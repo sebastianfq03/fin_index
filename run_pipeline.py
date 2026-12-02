@@ -3,57 +3,54 @@
 SCRIPT MAESTRO: run_pipeline.py
 PROYECTO: ÍNDICE DE VULNERABILIDAD FINANCIERA (IVF) & MODELADO LOOK-ALIKE (ENAHO 2025)
 ================================================================================
-Ejecuta de principio a fin el pipeline analítico y econométrico:
-1. Etapa 1: Ingeniería de datos e integración relacional multi-nivel ENAHO 2025.
-2. Etapa 2: Limpieza de centinelas e imputación rigurosa MAR + MICE (TFNR=0.00).
-3. Etapa 3: Modelo 1 — Clases Latentes Mixtas (StepMix), selección autónoma de K*,
-            pesos de Shannon y cálculo del IVF Continuo (0-1000).
-4. Etapa 4: Modelo 2 — CatBoost Look-Alike con calibración isotónica en panel adulto
-            y scoring de propensión en no bancarizados.
-5. Etapa 5: Bootstrap complejo por conglomerados (CONGLOME, B=200) + Algoritmo Húngaro,
-            explicabilidad SHAP agrupada y Matriz Estratégica 2D.
-6. Entregables: Exportación de datos limpios, Figuras 300 DPI, Dashboard BI (HTML)
-                e Informe de Investigación Científica (PDF).
+Ejecuta de principio a fin el pipeline analítico y microeconométrico sin fugas:
+1. Etapa 1: Integración relacional de 7 módulos ENAHO 2025 + colateral SUNARP estricto.
+2. Etapa 2: Depuración de centinelas (con llaves protegidas) e imputación MICE (TFNR=0.0).
+3. Etapa 3: StepMix Mixto (Bernoulli + Ordinal + Gaussiana) + Selección K* + Shannon IVF + Baseline MCA+GMM.
+4. Etapa 4: Look-Alike StratifiedGroupKFold (CONGLOME) + SurveyImputer Inside-Fold + Isotónica FrozenEstimator + Baselines.
+5. Etapa 5: Bootstrap complejo por conglomerados, TreeSHAP agrupado, DuckDB Star Schema, Dashboard HTML y PDF PC3.
 """
 
+from __future__ import annotations
+
+import logging
 import os
 import sys
 import time
-import logging
-import yaml
+import joblib
 import numpy as np
-import pandas as pd
+import yaml
 
-from src.enaho_2025_loader import integrate_enaho_2025_datasets
-from src.imputation_engine import run_full_imputation_pipeline
-from src.lca_vulnerability_model import (
-    prepare_lca_feature_matrices,
-    evaluate_lca_k_grid,
-    compute_shannon_weights_and_base_score,
-    build_continuous_ivf
-)
-from src.lookalike_propensity_model import (
-    train_and_calibrate_lookalike_model,
-    score_unbanked_population
-)
 from src.bootstrap_validation import run_complex_cluster_bootstrap
+from src.enaho_2025_loader import integrate_enaho_2025_datasets
 from src.explainability_and_strategy import (
     assign_strategic_quadrants,
     compute_shap_explanations,
-    generate_research_figures
+    generate_research_figures,
 )
 from src.html_dashboard_generator import generate_interactive_bi_dashboard
+from src.imputation_engine import run_full_imputation_pipeline
+from src.lca_vulnerability_model import (
+    build_continuous_ivf,
+    compute_shannon_weights_and_base_score,
+    evaluate_lca_k_grid,
+    evaluate_mca_gmm_baseline,
+    prepare_lca_feature_matrices,
+)
+from src.lookalike_propensity_model import (
+    score_unbanked_population,
+    train_and_calibrate_lookalike_model,
+)
 from src.pdf_research_generator import build_research_pdf_report
-from src.generate_pipeline_summary_pdf import build_pipeline_summary_pdf
+from src.sql_warehouse import materialize_enaho_warehouse
 
-# Configurar logging profesional
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler("pipeline_execution.log", mode="w", encoding="utf-8")
-    ]
+        logging.FileHandler("pipeline_execution.log", mode="w", encoding="utf-8"),
+    ],
 )
 logger = logging.getLogger("IVF_Pipeline")
 
@@ -63,129 +60,206 @@ def main():
     logger.info("================================================================================")
     logger.info("   INICIANDO PIPELINE MAESTRO: IVF Y MODELADO LOOK-ALIKE (ENAHO 2025)           ")
     logger.info("================================================================================")
-    
-    # 0. Carga de Configuración
+
     config_path = "config/config.yaml"
     with open(config_path, "r", encoding="utf-8") as f:
         config = yaml.safe_load(f)
-        
+
+    models_dir = config["paths"].get("models_dir", "models")
+    processed_dir = config["paths"]["processed_dir"]
     os.makedirs(config["paths"]["reports_dir"], exist_ok=True)
     os.makedirs(config["paths"]["figures_dir"], exist_ok=True)
-    os.makedirs(config["paths"]["processed_dir"], exist_ok=True)
-    
+    os.makedirs(processed_dir, exist_ok=True)
+    os.makedirs(models_dir, exist_ok=True)
+
     # --------------------------------------------------------------------------
     # ETAPA 1: INGENIERÍA DE DATOS E INTEGRACIÓN ENAHO 2025
     # --------------------------------------------------------------------------
     logger.info(">>> [ETAPA 1/5] Carga e Integración Relacional Multi-Nivel de ENAHO 2025...")
-    df_total, df_unbanked = integrate_enaho_2025_datasets(config)
-    logger.info(f"Panel Adulto Total (18-65 años): {len(df_total):,} registros.")
-    logger.info(f"Población Objetivo No Bancarizada: {len(df_unbanked):,} registros.")
-    
+    df_total_raw, df_unbanked_raw = integrate_enaho_2025_datasets(config)
+    logger.info(f"Panel Adulto Total (18-65 años): {len(df_total_raw):,} registros.")
+    logger.info(f"Población Objetivo No Bancarizada: {len(df_unbanked_raw):,} registros.")
+
     # --------------------------------------------------------------------------
-    # ETAPA 2: LIMPIEZA DE CENTINELAS E IMPUTACIÓN ECONOMÉTRICA (MAR + MICE)
+    # ETAPA 2: IMPUTACIÓN DE NO BANCARIZADOS PARA SEGMENTACIÓN NO SUPERVISADA
+    # (Nota: df_total_raw se mantiene sin imputar para evitar fuga entre folds)
     # --------------------------------------------------------------------------
-    logger.info(">>> [ETAPA 2/5] Limpieza de Centinelas e Imputación Econométrica MAR / MICE...")
-    df_unbanked_clean = run_full_imputation_pipeline(df_unbanked, config)
-    df_total_clean = run_full_imputation_pipeline(df_total, config)
-    
+    logger.info(">>> [ETAPA 2/5] Limpieza de Centinelas e Imputación Econométrica MICE (No Bancarizados)...")
+    df_unbanked_clean = run_full_imputation_pipeline(df_unbanked_raw, config)
+
     # --------------------------------------------------------------------------
-    # ETAPA 3: MODELO 1 — MEZCLAS MIXTAS (STEPMIX), K* ÓPTIMO E ÍNDICE IVF
+    # ETAPA 3: MODELO 1 — STEPMIX MIXTO, K* ÓPTIMO, SHANNON IVF Y BASELINE MCA+GMM
     # --------------------------------------------------------------------------
-    logger.info(">>> [ETAPA 3/5] Estimación de Clases Latentes Mixtas y Búsqueda de K* Óptimo...")
-    X_all, cat_cols, cont_cols, weights = prepare_lca_feature_matrices(df_unbanked_clean)
-    best_model, k_star, metrics_grid_df, all_models = evaluate_lca_k_grid(
-        X_all, cat_cols, cont_cols, weights, config
+    logger.info(">>> [ETAPA 3/5] Estimación StepMix Mixta, Selección K* y Baseline MCA+GMM...")
+    seed = int(config["project"]["seed"])
+    X_all, cat_cols, cont_cols, weights, measurement_structure, cont_stats = prepare_lca_feature_matrices(
+        df_unbanked_clean, seed=seed
     )
-    
+    best_model, k_star, metrics_grid_df, _ = evaluate_lca_k_grid(
+        X_all, cat_cols, cont_cols, weights, measurement_structure, config
+    )
+
     logger.info("Calculando Ponderación de Shannon y Score Base Vi...")
-    V_i, shannon_w, equal_w, weights_comp_df = compute_shannon_weights_and_base_score(df_unbanked_clean)
-    
+    V_i, shannon_w, _, weights_comp_df = compute_shannon_weights_and_base_score(df_unbanked_clean)
+
     logger.info("Construyendo Índice de Vulnerabilidad Financiera (IVF Continuo 0-1000)...")
-    df_unbanked_ivf, cluster_summary_df, profile_names = build_continuous_ivf(
+    df_unbanked_ivf, cluster_summary_df, profile_names, sorted_cluster_order = build_continuous_ivf(
         df_unbanked_clean, best_model, X_all, V_i, config
     )
-    
-    # --------------------------------------------------------------------------
-    # ETAPA 4: MODELO 2 — LOOK-ALIKE DE PROPENSIÓN A LA BANCARIZACIÓN
-    # --------------------------------------------------------------------------
-    logger.info(">>> [ETAPA 4/5] Entrenamiento del Modelo Look-Alike (CatBoost Calibrado)...")
-    calibrated_model, base_cb, lookalike_metrics, lookalike_features = train_and_calibrate_lookalike_model(
-        df_total_clean, config
+
+    mca_comp_df = evaluate_mca_gmm_baseline(
+        df_unbanked_clean, df_unbanked_ivf["cluster_lca"].values, k_star, config
     )
-    
-    logger.info("Infiriendo Propensión a Bancarización sobre No Bancarizados...")
-    df_unbanked_scored, propensity_scores = score_unbanked_population(
-        calibrated_model, base_cb, df_unbanked_ivf, lookalike_features
+
+    # --------------------------------------------------------------------------
+    # ETAPA 4: MODELO 2 — LOOK-ALIKE STRICTLY OUT-OF-FOLD POR CONGLOMERADOS
+    # --------------------------------------------------------------------------
+    logger.info(">>> [ETAPA 4/5] Entrenamiento OOF Look-Alike (StratifiedGroupKFold + Isotónica)...")
+    (
+        lookalike_bundle,
+        lookalike_comp_df,
+        calibration_df,
+        decile_lift_df,
+        lookalike_metrics,
+        oof_propensity,
+    ) = train_and_calibrate_lookalike_model(df_total_raw, config)
+
+    df_unbanked_scored, _ = score_unbanked_population(
+        df_total_raw, df_unbanked_ivf, oof_propensity
     )
-    
+
     # --------------------------------------------------------------------------
-    # ETAPA 5: BOOTSTRAP POR CONGLOMERADOS, SHAP Y MATRIZ ESTRATÉGICA 2D
+    # ETAPA 5: BOOTSTRAP POR CONGLOMERADOS, CUADRANTES, SHAP Y FIGURAS
     # --------------------------------------------------------------------------
-    logger.info(">>> [ETAPA 5/5] Bootstrap Complejo por Conglomerados (B=200) + SHAP + Matriz 2D...")
-    n_boot = config["bootstrap"]["n_replicates"]
+    logger.info(">>> [ETAPA 5/5] Bootstrap Complejo por Conglomerados + SHAP Agrupado + Matriz 2D...")
+    n_boot = int(config["bootstrap"]["n_replicates"])
     bootstrap_summary_df, bootstrap_data = run_complex_cluster_bootstrap(
-        df_unbanked_scored, best_model, k_star, cat_cols, cont_cols, config, n_replicates=n_boot
+        df_unbanked_scored,
+        best_model,
+        k_star,
+        cat_cols,
+        cont_cols,
+        config,
+        n_replicates=n_boot,
+        sorted_cluster_order=sorted_cluster_order,
+        cont_stats=cont_stats,
     )
-    
-    logger.info("Asignando Cuadrantes Estratégicos de Inclusión 2D...")
+
     df_final = assign_strategic_quadrants(df_unbanked_scored, config)
-    
-    logger.info("Calculando Valores de Shapley (SHAP)...")
-    shap_vals, shap_importance_df = compute_shap_explanations(
-        base_cb, df_total_clean, lookalike_features
+
+    logger.info("Calculando Valores de Shapley (TreeSHAP con dominio agrupado pre-absoluto)...")
+    df_total_imputed = lookalike_bundle["imputer"].transform(df_total_raw)
+    _, shap_importance_df = compute_shap_explanations(
+        lookalike_bundle["base_cb"], df_total_imputed, lookalike_bundle["features"]
     )
-    
-    logger.info("Generando Figuras de Investigación de Alta Resolución (300 DPI)...")
+
+    logger.info("Generando Figuras de Investigación (7 láminas a 300 DPI)...")
     figure_paths = generate_research_figures(
-        df_final, metrics_grid_df, shap_importance_df, bootstrap_data,
-        cluster_summary_df, config["paths"]["figures_dir"]
+        df_final,
+        metrics_grid_df,
+        shap_importance_df,
+        bootstrap_data,
+        cluster_summary_df,
+        config["paths"]["figures_dir"],
+        lookalike_comp_df=lookalike_comp_df,
+        calibration_df=calibration_df,
+        decile_lift_df=decile_lift_df,
+        mca_comp_df=mca_comp_df,
     )
-    
+
     # --------------------------------------------------------------------------
-    # EXPORTACIÓN DE RESULTADOS Y BASES PROCESADAS
+    # PERSISTENCIA DE MODELOS, CSVs Y ALMACÉN DIMENSIONAL DUCKDB
     # --------------------------------------------------------------------------
-    processed_dir = config["paths"]["processed_dir"]
-    logger.info(f"Exportando resultados tabulares a {processed_dir}...")
-    
+    bundle_path = os.path.join(models_dir, "ivf_lookalike_bundle.joblib")
+    joblib.dump(
+        {
+            "lca_model": best_model,
+            "k_star": k_star,
+            "sorted_cluster_order": sorted_cluster_order,
+            "cont_stats": cont_stats,
+            "shannon_w": shannon_w,
+            "profile_names": profile_names,
+            "lookalike_bundle": lookalike_bundle,
+        },
+        bundle_path,
+    )
+
+    logger.info(f"Exportando resultados tabulares (10 CSVs) a {processed_dir}...")
     df_final.to_csv(os.path.join(processed_dir, "enaho_2025_no_bancarizados_ivf_scored.csv"), index=False, sep=";", encoding="latin1")
     cluster_summary_df.to_csv(os.path.join(processed_dir, "resumen_perfiles_k_star.csv"), sep=";", encoding="latin1")
     metrics_grid_df.to_csv(os.path.join(processed_dir, "grilla_evaluacion_k.csv"), index=False, sep=";", encoding="latin1")
     bootstrap_summary_df.to_csv(os.path.join(processed_dir, "validacion_bootstrap_resumen.csv"), index=False, sep=";", encoding="latin1")
     shap_importance_df.to_csv(os.path.join(processed_dir, "importancia_variables_shap.csv"), index=False, sep=";", encoding="latin1")
     weights_comp_df.to_csv(os.path.join(processed_dir, "comparacion_pesos_dimensiones.csv"), index=False, sep=";", encoding="latin1")
-    
+    lookalike_comp_df.to_csv(os.path.join(processed_dir, "lookalike_model_comparison.csv"), index=False, sep=";", encoding="latin1")
+    calibration_df.to_csv(os.path.join(processed_dir, "lookalike_calibration_curve.csv"), index=False, sep=";", encoding="latin1")
+    decile_lift_df.to_csv(os.path.join(processed_dir, "lookalike_decile_lift.csv"), index=False, sep=";", encoding="latin1")
+    mca_comp_df.to_csv(os.path.join(processed_dir, "lca_vs_mca_gmm_baseline.csv"), index=False, sep=";", encoding="latin1")
+
+    sql_audit = materialize_enaho_warehouse(
+        df_final=df_final,
+        cluster_summary_df=cluster_summary_df,
+        db_path=config["paths"].get("duckdb_path", "reports/data/enaho_ivf_dw.duckdb"),
+        schema_sql_path="sql/enaho_star_schema.sql",
+    )
+
     # --------------------------------------------------------------------------
-    # COMPILACIÓN DE ENTREGABLES (HTML + PDF)
+    # COMPILACIÓN DE ENTREGABLES (HTML + PDF PC3)
     # --------------------------------------------------------------------------
     logger.info(">>> Compilando Dashboard Interactivo Autónomo (Plotly HTML)...")
     html_path = generate_interactive_bi_dashboard(
-        df_final, df_total_clean, metrics_grid_df, cluster_summary_df,
-        shap_importance_df, bootstrap_summary_df, profile_names, k_star,
-        config["paths"]["dashboard_html"]
-    )
-    
-    logger.info(">>> Compilando Informe Técnico y Científico de Investigación (ReportLab PDF)...")
-    pdf_path = build_research_pdf_report(
-        df_final, df_total_clean, metrics_grid_df, cluster_summary_df,
-        shap_importance_df, bootstrap_summary_df, weights_comp_df,
-        lookalike_metrics, figure_paths, k_star, config["paths"]["report_pdf"]
+        df_unbanked=df_final,
+        df_total=df_total_raw,
+        metrics_grid_df=metrics_grid_df,
+        cluster_summary_df=cluster_summary_df,
+        shap_importance_df=shap_importance_df,
+        bootstrap_summary_df=bootstrap_summary_df,
+        profile_names=profile_names,
+        k_star=k_star,
+        output_html_path=config["paths"]["dashboard_html"],
+        lookalike_comp_df=lookalike_comp_df,
+        calibration_df=calibration_df,
+        decile_lift_df=decile_lift_df,
+        mca_comp_df=mca_comp_df,
+        shannon_w=shannon_w,
+        logit_params=lookalike_bundle["logit_params"],
+        alpha_ivf=float(config["lca_model"]["alpha_ivf"]),
     )
 
-    logger.info(">>> Compilando Memoria Técnica del Pipeline (ReportLab PDF)...")
-    memoria_pdf_path = os.path.join(config["paths"]["reports_dir"], "Memoria_Tecnica_Desarrollo_Pipeline_IVF.pdf")
-    build_pipeline_summary_pdf(memoria_pdf_path)
-    
+    logger.info(">>> Compilando Informe Técnico Editorial PC3 (Chrome Headless PDF)...")
+    pdf_path = build_research_pdf_report(
+        df_unbanked=df_final,
+        df_total=df_total_raw,
+        metrics_grid_df=metrics_grid_df,
+        cluster_summary_df=cluster_summary_df,
+        shap_importance_df=shap_importance_df,
+        bootstrap_summary_df=bootstrap_summary_df,
+        weights_comparison_df=weights_comp_df,
+        lookalike_comp_df=lookalike_comp_df,
+        mca_comp_df=mca_comp_df,
+        decile_lift_df=decile_lift_df,
+        sql_audit=sql_audit,
+        figure_paths=figure_paths,
+        k_star=k_star,
+        output_pdf_path=config["paths"]["report_pdf"],
+    )
+
     t_elapsed = time.time() - t_start
     logger.info("================================================================================")
-    logger.info(f"   PIPELINE COMPLETADO CON ÉXITO EN {t_elapsed/60:.2f} MINUTOS ({t_elapsed:.1f} SEGUNDOS)    ")
+    logger.info(f"   PIPELINE COMPLETADO CON ÉXITO EN {t_elapsed / 60:.2f} MINUTOS ({t_elapsed:.1f} SEGUNDOS)")
     logger.info("================================================================================")
     logger.info(f"1. K* Óptimo Seleccionado Algorítmicamente: K* = {k_star}")
-    logger.info(f"2. Población No Bancarizada Expandida: {int(df_final['FAC500A'].sum()):,} personas")
+    logger.info(f"2. Población No Bancarizada Expandida: {int(round(df_final['FAC500A'].sum())):,} personas")
     logger.info(f"3. IVF Medio Ponderado: {np.average(df_final['indice_ivf'], weights=df_final['FAC500A']):.2f} puntos")
-    logger.info(f"4. Desempeño Look-Alike en Test: ROC-AUC = {lookalike_metrics['ROC_AUC']:.4f} | KS = {lookalike_metrics['KS_Statistic']:.2f}%")
-    logger.info(f"5. Dashboard HTML Autónomo: {html_path} ({os.path.getsize(html_path):,} bytes)")
-    logger.info(f"6. Informe Científico PDF: {pdf_path} ({os.path.getsize(pdf_path):,} bytes)")
-    logger.info(f"7. Memoria Técnica PDF: {memoria_pdf_path} ({os.path.getsize(memoria_pdf_path):,} bytes)")
+    logger.info(
+        f"4. Desempeño Look-Alike OOF Calibrado: PR-AUC = {lookalike_metrics['PR_AUC']:.4f} | "
+        f"ROC-AUC = {lookalike_metrics['ROC_AUC']:.4f} | ECE = {lookalike_metrics['ECE']:.5f} | "
+        f"KS = {lookalike_metrics['KS_Statistic']:.2f}%"
+    )
+    logger.info(f"5. Bundle Persistido: {bundle_path} ({os.path.getsize(bundle_path):,} bytes)")
+    logger.info(f"6. DuckDB DW: {sql_audit['db_path']} | Tablas: {sql_audit['table_counts']}")
+    logger.info(f"7. Dashboard HTML Autónomo: {html_path} ({os.path.getsize(html_path):,} bytes)")
+    logger.info(f"8. Informe Técnico PDF (PC3): {pdf_path} ({os.path.getsize(pdf_path):,} bytes)")
     logger.info("================================================================================")
 
 

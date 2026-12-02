@@ -11,11 +11,13 @@ project:
 
 paths:
   data_dir: "Datos"
+  models_dir: "models"
   reports_dir: "reports"
   figures_dir: "reports/figures"
   processed_dir: "reports/data"
   dashboard_html: "reports/dashboard_ivf_enaho2025.html"
-  report_pdf: "reports/Informe_Investigacion_IVF_ENAHO2025.pdf"
+  report_pdf: "reports/Informe_Tecnico_IVF_ENAHO2025.pdf"
+  duckdb_path: "reports/data/enaho_ivf_dw.duckdb"
 
 files:
   mod_100: "Enaho01-2025-100.csv"

@@ -1,0 +1,5 @@
+Modelo;ROC_AUC_OOF;PR_AUC_OOF;KS_pct;Brier_OOF;ECE_OOF;Lift_Decil_10
+Dummy Baseline (Prior);0.4958;0.5978;0.01;0.242;0.04681;0.97
+Regresión Logística Ponderada (Baseline);0.8045;0.8645;46.86;0.1762;0.0181;1.61
+CatBoost Look-Alike (Crudo OOF);0.8279;0.8842;49.14;0.1652;0.00881;1.64
+CatBoost + Isotónica OOF (FrozenEstimator);0.826;0.8806;48.86;0.166;0.00534;1.63

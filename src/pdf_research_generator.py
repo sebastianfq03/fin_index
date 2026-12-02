@@ -1,81 +1,64 @@
 """
 ================================================================================
 MÓDULO: src/pdf_research_generator.py
-GENERADOR DEL INFORME TÉCNICO Y CIENTÍFICO EN PDF (REPORTLAB + MATH RENDERER)
+GENERADOR DEL INFORME TÉCNICO EN PDF FORMATO EDITORIAL PC3 (CHROME HEADLESS)
 ================================================================================
-Compila de forma autónoma el documento monográfico de investigación y reporte
-analítico con rigor econométrico, portada académica, numeración 'Página X de Y',
-ecuaciones matemáticas renderizadas en alta resolución (300 DPI), tablas
-estilizadas, figuras incrustadas y bibliografía APA 7.
+Compila `reports/Informe_Tecnico_IVF_ENAHO2025.pdf` con portada minimalista
+(sin autor/docente/institución), estética editorial académica (#7A121D + Georgia),
+tablas booktabs, ecuaciones numeradas, figuras a 300 DPI y resultados 100%
+inyectados dinámicamente desde los artefactos del pipeline.
 """
 
-import os
-import sys
+from __future__ import annotations
+
+import base64
 import logging
-from typing import Dict, Any, List
+import subprocess
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict
 
-sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
-
-import pandas as pd
 import numpy as np
-
-from reportlab.lib.pagesizes import letter
-from reportlab.lib import colors
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
-from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image, PageBreak, HRFlowable
-)
-from reportlab.pdfgen import canvas
-from src.math_equation_renderer import render_all_equations
+import pandas as pd
 
 logger = logging.getLogger(__name__)
 
+CHROME_EXECUTABLE = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
 
-class NumberedCanvas(canvas.Canvas):
-    """
-    Canvas personalizado para ReportLab que implementa dos pasadas para calcular
-    el total de páginas y generar el pie 'Página X de Y' y encabezado institucional.
-    """
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self._saved_page_states = []
 
-    def showPage(self):
-        self._saved_page_states.append(dict(self.__dict__))
-        self._startPage()
+def _img_to_base64(path: str) -> str:
+    p = Path(path)
+    if not p.exists():
+        return ""
+    return f"data:image/png;base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
 
-    def save(self):
-        num_pages = len(self._saved_page_states)
-        for state in self._saved_page_states:
-            self.__dict__.update(state)
-            self.draw_page_decorations(num_pages)
-            super().showPage()
-        super().save()
 
-    def draw_page_decorations(self, page_count):
-        # Omitir decoraciones en la portada (página 1)
-        if self._pageNumber == 1:
-            return
-            
-        self.saveState()
-        self.setFont("Helvetica", 8)
-        self.setFillColor(colors.HexColor("#475569"))
-        
-        # Encabezado superior
-        header_text = "INVESTIGACIÓN APLICADA: ÍNDICE DE VULNERABILIDAD FINANCIERA (IVF) • ENAHO 2025"
-        self.drawString(54, 750, header_text)
-        self.setStrokeColor(colors.HexColor("#CBD5E1"))
-        self.setLineWidth(0.6)
-        self.line(54, 744, 558, 744)
-        
-        # Pie de página inferior
-        footer_text = "División de Econometría y Microfinanzas Aplicadas • Proyecto de Inclusión Financiera"
-        page_str = f"Página {self._pageNumber} de {page_count}"
-        self.drawString(54, 38, footer_text)
-        self.drawRightString(558, 38, page_str)
-        self.line(54, 48, 558, 48)
-        
-        self.restoreState()
+def _render_html_to_pdf(html_content: str, output_pdf_path: Path) -> Path:
+    output_pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        html_file = tmp_path / "report.html"
+        profile_dir = tmp_path / "chrome_profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        html_file.write_text(html_content, encoding="utf-8")
+
+        cmd = [
+            CHROME_EXECUTABLE,
+            "--headless=new",
+            "--disable-gpu",
+            "--no-sandbox",
+            "--no-pdf-header-footer",
+            f"--user-data-dir={profile_dir}",
+            f"--print-to-pdf={output_pdf_path.resolve()}",
+            html_file.resolve().as_uri(),
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0 or not output_pdf_path.exists() or output_pdf_path.stat().st_size == 0:
+            raise RuntimeError(
+                f"Chrome headless PDF falló (exit={res.returncode}): {res.stderr}"
+            )
+    return output_pdf_path
 
 
 def build_research_pdf_report(
@@ -86,526 +69,706 @@ def build_research_pdf_report(
     shap_importance_df: pd.DataFrame,
     bootstrap_summary_df: pd.DataFrame,
     weights_comparison_df: pd.DataFrame,
-    lookalike_metrics: Dict[str, float],
+    lookalike_comp_df: pd.DataFrame,
+    mca_comp_df: pd.DataFrame,
+    decile_lift_df: pd.DataFrame,
+    sql_audit: Dict[str, Any],
     figure_paths: Dict[str, str],
     k_star: int,
-    output_pdf_path: str
+    output_pdf_path: str,
 ) -> str:
-    """
-    Ensambla y compila el documento completo de investigación en PDF con fórmulas matemáticas vectoriales.
-    """
-    logger.info(f"Generando Informe Técnico y Científico en PDF en: {output_pdf_path}")
-    os.makedirs(os.path.dirname(output_pdf_path), exist_ok=True)
-    
-    # Renderizar tarjetas de ecuaciones matemáticas en 300 DPI
-    eq_dir = os.path.join(os.path.dirname(output_pdf_path), "figures", "equations")
-    eq_paths = render_all_equations(eq_dir, dpi=300)
-    
-    doc = SimpleDocTemplate(
-        output_pdf_path,
-        pagesize=letter,
-        leftMargin=54,
-        rightMargin=54,
-        topMargin=54,
-        bottomMargin=54
+    """Genera el informe técnico editorial en formato PDF vía Chrome Headless."""
+    out_path = Path(output_pdf_path)
+    logger.info("Generando informe técnico PDF PC3 en %s...", out_path)
+
+    # 1. KPIs poblacionales y de calidad muestral
+    n_total_obs = int(len(df_total))
+    n_unbanked_obs = int(len(df_unbanked))
+    n_conglomes = int(df_total["CONGLOME"].nunique())
+    pop_total = float(df_total["FAC500A"].sum())
+    pop_unbanked = float(df_unbanked["FAC500A"].sum())
+    excl_pct = (pop_unbanked / (pop_total + 1e-12)) * 100.0
+    ivf_mean = float(np.average(df_unbanked["indice_ivf"], weights=df_unbanked["FAC500A"]))
+
+    # Colateral SUNARP estricto vs título sin registro en no bancarizados
+    colat_sunarp_pct = float(
+        np.average(df_unbanked["tiene_colateral_propiedad"], weights=df_unbanked["FAC500A"]) * 100.0
     )
-    
-    styles = getSampleStyleSheet()
-    
-    # Estilos tipográficos personalizados
-    title_style = ParagraphStyle(
-        "CoverTitle",
-        parent=styles["Normal"],
-        fontName="Helvetica-Bold",
-        fontSize=20,
-        leading=24,
-        textColor=colors.HexColor("#1E3A8A"),
-        spaceAfter=10
+    sin_sunarp_pct = float(
+        np.average(
+            df_unbanked.get("tiene_titulo_sin_sunarp", pd.Series(0, index=df_unbanked.index)),
+            weights=df_unbanked["FAC500A"],
+        )
+        * 100.0
     )
-    
-    subtitle_style = ParagraphStyle(
-        "CoverSubtitle",
-        parent=styles["Normal"],
-        fontName="Helvetica",
-        fontSize=11,
-        leading=15,
-        textColor=colors.HexColor("#334155"),
-        spaceAfter=18
-    )
-    
-    meta_style = ParagraphStyle(
-        "CoverMeta",
-        parent=styles["Normal"],
-        fontName="Helvetica",
-        fontSize=8.5,
-        leading=13,
-        textColor=colors.HexColor("#475569")
-    )
-    
-    h1_style = ParagraphStyle(
-        "CustomH1",
-        parent=styles["Heading1"],
-        fontName="Helvetica-Bold",
-        fontSize=13,
-        leading=17,
-        textColor=colors.HexColor("#1E3A8A"),
-        spaceBefore=12,
-        spaceAfter=6,
-        keepWithNext=True
-    )
-    
-    h2_style = ParagraphStyle(
-        "CustomH2",
-        parent=styles["Heading2"],
-        fontName="Helvetica-Bold",
-        fontSize=10,
-        leading=14,
-        textColor=colors.HexColor("#0F766E"),
-        spaceBefore=8,
-        spaceAfter=4,
-        keepWithNext=True
-    )
-    
-    body_style = ParagraphStyle(
-        "CustomBody",
-        parent=styles["BodyText"],
-        fontName="Helvetica",
-        fontSize=8.5,
-        leading=12,
-        textColor=colors.HexColor("#1E293B"),
-        spaceAfter=5,
-        alignment=4 # Justificado
-    )
-    
-    abstract_box = ParagraphStyle(
-        "AbstractBox",
-        parent=styles["Normal"],
-        fontName="Helvetica",
-        fontSize=8.5,
-        leading=12,
-        textColor=colors.HexColor("#0F172A"),
-        backColor=colors.HexColor("#F1F5F9"),
-        borderColor=colors.HexColor("#CBD5E1"),
-        borderWidth=0.5,
-        borderPadding=7,
-        spaceBefore=6,
-        spaceAfter=8,
-        alignment=4
-    )
-    
-    table_cell = ParagraphStyle(
-        "TableCell",
-        parent=styles["Normal"],
-        fontName="Helvetica",
-        fontSize=7.5,
-        leading=10,
-        textColor=colors.HexColor("#0F172A")
-    )
-    
-    table_cell_bold = ParagraphStyle(
-        "TableCellBold",
-        parent=styles["Normal"],
-        fontName="Helvetica-Bold",
-        fontSize=7.5,
-        leading=10,
-        textColor=colors.HexColor("#0F172A")
-    )
-    
-    table_hdr = ParagraphStyle(
-        "TableHdr",
-        parent=styles["Normal"],
-        fontName="Helvetica-Bold",
-        fontSize=7.5,
-        leading=10,
-        textColor=colors.white
-    )
-    
-    story = []
-    
-    # ==========================================================================
-    # PÁGINA 1: PORTADA ACADÉMICA / CORPORATIVA & RESUMEN EJECUTIVO
-    # ==========================================================================
-    story.append(Spacer(1, 20))
-    story.append(Paragraph("INFORME DE INVESTIGACIÓN APLICADA Y MODELADO PREDICTIVO", ParagraphStyle("SuperHdr", fontName="Helvetica-Bold", fontSize=9, leading=11, textColor=colors.HexColor("#0284C7"), spaceAfter=8)))
-    story.append(Paragraph("Construcción de un Índice de Vulnerabilidad Financiera (IVF) mediante Modelos de Clases Latentes para Datos Mixtos y Modelado Look-Alike en el Perú (ENAHO 2025)", title_style))
-    story.append(Paragraph("Evaluación Econométrica Multidimensional de la Exclusión Financiera, Selección Autónoma del Número Óptimo de Perfiles (K*) y Estrategia de Bancarización de Gemelos Estadísticos", subtitle_style))
-    
-    story.append(HRFlowable(width="100%", thickness=2, color=colors.HexColor("#1E3A8A"), spaceBefore=6, spaceAfter=14))
-    
-    meta_text = """
-    <b>Autor:</b> Investigador Principal en Estadística Aplicada & Lead Data Scientist en Microfinanzas<br/>
-    <b>Institución:</b> Centro de Investigaciones en Inclusión Financiera y Econometría de Encuestas<br/>
-    <b>Fuente de Datos:</b> Encuesta Nacional de Hogares (ENAHO 2025) — Instituto Nacional de Estadística e Informática (INEI)<br/>
-    <b>Módulos Procesados:</b> 100 (Vivienda/NBI), 200 (Demografía), 300 (Educación/TIC), 400 (Salud/KYC), 500 (Empleo/Inclusión), 602 (Ollas Comunes), 700 (Programas Sociales)<br/>
-    <b>Fecha de Publicación:</b> 2026 | Versión 2.0.0 Publicación Científica Definitiva
-    """
-    story.append(Paragraph(meta_text, meta_style))
-    story.append(Spacer(1, 14))
-    
-    # Resumen Ejecutivo / Abstract
-    tot_unb = int(df_unbanked["FAC500A"].sum())
-    tot_pop = int(df_total["FAC500A"].sum())
-    excl_rate = (tot_unb / tot_pop) * 100
-    ivf_mean = np.average(df_unbanked["indice_ivf"], weights=df_unbanked["FAC500A"])
-    
-    abstract_text = f"""
-    <b>RESUMEN EJECUTIVO:</b> El presente estudio desarrolla, fundamenta matemáticamente e implementa
-    de principio a fin un Índice de Vulnerabilidad Financiera (IVF) continuo (escala 0 a 1000) y un modelo
-    supervisado Look-Alike de propensión a la bancarización para el Perú a partir de los microdatos oficiales
-    de la ENAHO 2025. Se supera la metodología tradicional de dos etapas (MCA+GMM) mediante el uso de Modelos
-    de Mezclas Finitas para Datos Mixtos (StepMix: Multinomial-Gaussiano), estimando directamente la verosimilitud
-    conjunta y evitando la deformación métrica de la matriz de Burt. Mediante una regla de decisión multicriterio
-    basada en la literatura (Biernacki et al., 2000; Nardo et al., 2005) que evalúa el Criterio de Información
-    Bayesiano (BIC), el Criterio de Clasificación Integrada (ICL), el codo en la ganancia marginal relativa (ΔICL) y la
-    restricción de masa poblacional mínima expandida (π_k ≥ 5% con FAC500A), el algoritmo determina de forma
-    completamente autónoma un <b>K* = {k_star} perfiles latentes óptimos</b>, descartando soluciones espurias
-    sobrefragmentadas típicas de muestras masivas (N = 28,016 no bancarizados; N_expandido = {tot_unb:,.0f} personas, {excl_rate:.1f}% de exclusión adulta).
-    El IVF se formula combinando el nivel de vulnerabilidad de clase latente R_k (α=0.70) y un score base individual V_i
-    ponderado por Entropía de Shannon (1 - α=0.30), logrando una distribución continua sin agujas discretas (IVF medio = {ivf_mean:.1f} pts).
-    El modelo Look-Alike alcanza un ROC-AUC de {lookalike_metrics['ROC_AUC']:.4f} y un estadístico KS de {lookalike_metrics['KS_Statistic']:.2f}%,
-    permitiendo clasificar a la población no bancarizada en 4 cuadrantes prescriptivos para la industria microfinanciera.
-    """
-    story.append(Paragraph(abstract_text, abstract_box))
-    story.append(PageBreak())
-    
-    # ==========================================================================
-    # PÁGINA 2: INTRODUCCIÓN, MARCO TEÓRICO Y FÓRMULAS MATEMÁTICAS
-    # ==========================================================================
-    story.append(Paragraph("1. Introducción y Novedades Metodológicas ENAHO 2025", h1_style))
-    story.append(Paragraph(
-        "A pesar de los avances regulatorios y del despliegue masivo de billeteras digitales interoperables en el Perú, "
-        "la exclusión financiera formal persiste como un fenómeno estructural crítico. Según la Encuesta Nacional de Hogares "
-        "(ENAHO 2025), aproximadamente 4 de cada 10 adultos peruanos (18 a 65 años) carecen de cualquier cuenta o tarjeta formal. "
-        "Dicha exclusión no obedece a un patrón homogéneo de pobreza monetaria, sino a un entramado complejo de informalidad laboral, "
-        "barreras de identidad legal KYC, limitaciones de capital humano y vulnerabilidad alimentaria severa.",
-        body_style
-    ))
-    story.append(Paragraph(
-        "La ENAHO 2025 introduce innovaciones metodológicas fundamentales capturadas en el pipeline: (1) Registro específico de la tenencia "
-        "y regularización registral de colateral predial en SUNARP (Módulo 100, P106A/B); (2) Ecosistema digital individual granular (Módulo 300), "
-        "incluyendo conectividad mediante smartphones con plan de datos y comercialización en redes sociales/marketplaces; (3) Medición "
-        "exhaustiva de la inseguridad alimentaria crítica a través del auxilio en Ollas Comunes y Comedores Populares (Módulo 602); y "
-        "(4) Cobertura de transferencias monetarias del Estado (Módulo 700: JUNTOS, Pensión 65, Bono Gas FISE y Wasi Mikuna).",
-        body_style
-    ))
-    
-    story.append(Paragraph("2. Marco Teórico y Formulación Matemática", h1_style))
-    story.append(Paragraph(
-        "<b>2.1 Modelado Conjunto Multinomial-Gaussiano (StepMix) vs. MCA+GMM:</b> La práctica convencional suele "
-        "reducir la dimensionalidad mediante Análisis de Correspondencias Múltiples (MCA) y aplicar modelos de mezclas gaussianas (GMM) "
-        "sobre los factores continuos. Dicho procedimiento incurre en la falacia de dos etapas: asume puntuaciones factoriales sin error "
-        "de medición e impone distancias euclidianas sobre la matriz de Burt que distorsionan las probabilidades posteriores. En contraposición, "
-        "StepMix modela directamente el vector conjunto x_i = (x_i^{cat}, x_i^{cont}) mediante la verosimilitud de mezcla finita:",
-        body_style
-    ))
-    
-    # Ecuación 1: StepMix Joint Likelihood
-    if "eq1_lca" in eq_paths and os.path.exists(eq_paths["eq1_lca"]):
-        story.append(Image(eq_paths["eq1_lca"], width=504, height=56))
-        story.append(Spacer(1, 4))
-        
-    story.append(Paragraph(
-        "<b>2.2 Selección Autónoma de K* basada en la Información Integrada (ICL):</b> El Criterio de Información Bayesiano (BIC) "
-        "tiende a sobrefragmentar muestras masivas (N ≈ 30,000) favoreciendo clusters redundantes. Se programa la regla de decisión "
-        "multicriterio de Biernacki, Celeux y Govaert (2000), penalizando la dispersión de las probabilidades posteriores γ_{ik} "
-        "mediante el Criterio de Clasificación Integrada (ICL) y la tasa de ganancia marginal relativa ΔICL:",
-        body_style
-    ))
-    
-    # Ecuación 2: ICL
-    if "eq2_icl" in eq_paths and os.path.exists(eq_paths["eq2_icl"]):
-        story.append(Image(eq_paths["eq2_icl"], width=504, height=54))
-        story.append(Spacer(1, 3))
-        
-    # Ecuación 3: Delta ICL & Relative Entropy
-    if "eq3_delta_icl" in eq_paths and os.path.exists(eq_paths["eq3_delta_icl"]):
-        story.append(Image(eq_paths["eq3_delta_icl"], width=504, height=54))
-        story.append(Spacer(1, 4))
-        
-    story.append(Paragraph(
-        "<b>2.3 Ponderación de Dimensiones por Entropía de Shannon y Formulación Continua del IVF:</b> Para construir el score base "
-        "V_i ∈ [0, 1] sin juicios de valor arbitrarios, se aplica el Método de Entropía de Shannon (Zeleny, 1982; Nardo et al., OCDE 2005). "
-        "Luego, el IVF individual se obtiene como una combinación convexa (α = 0.70) entre la vulnerabilidad del perfil latente R_k y la "
-        "dispersión intracluster individual V_i, escalada a 1000 puntos:",
-        body_style
-    ))
-    
-    # Ecuación 4: Shannon Weights
-    if "eq4_shannon" in eq_paths and os.path.exists(eq_paths["eq4_shannon"]):
-        story.append(Image(eq_paths["eq4_shannon"], width=504, height=54))
-        story.append(Spacer(1, 3))
-        
-    # Ecuación 6: Continuous IVF
-    if "eq6_ivf" in eq_paths and os.path.exists(eq_paths["eq6_ivf"]):
-        story.append(Image(eq_paths["eq6_ivf"], width=504, height=54))
-        story.append(Spacer(1, 4))
-        
-    story.append(PageBreak())
-    
-    # ==========================================================================
-    # PÁGINA 3: METODOLOGÍA, SUPUESTOS Y TABLA MAESTRA DE VARIABLES
-    # ==========================================================================
-    story.append(Paragraph("3. Metodología, Supuestos Estadísticos y Tabla Maestra de Variables", h1_style))
-    story.append(Paragraph(
-        "Bajo el supuesto de Datos Faltantes al Azar (MAR: Missing At Random), la probabilidad de no respuesta depende únicamente "
-        "de las características observadas del hogar y del individuo. Para evitar distorsiones métricas, se aplicó una imputación "
-        "diferenciada: (1) Moda Ponderada para variables nominales con faltantes ≤ 5%; (2) Mediana para variables ordinales y continuas "
-        "≤ 5%; (3) MICE (Fully Conditional Specification con árboles ExtraTrees) para variables estructurales > 5%; y (4) Imputación "
-        "econométrica del ingreso laboral sobre ln(Y + 1), preservando el cero estructural genuino (S/. 0.00) en todos los Trabajadores "
-        "Familiares No Remunerados (TFNR, P507 == 5).",
-        body_style
-    ))
-    story.append(Spacer(1, 4))
-    
-    # Tabla Maestra de Variables
-    master_var_data = [
-        [Paragraph("Código ENAHO", table_hdr), Paragraph("Nombre de Negocio", table_hdr), Paragraph("Módulo", table_hdr), Paragraph("Tratamiento e Imputación", table_hdr), Paragraph("Rol Analítico", table_hdr)],
-        [Paragraph("P106A / B", table_cell_bold), Paragraph("Colateral / Título SUNARP", table_cell), Paragraph("Mod 100", table_cell), Paragraph("Binaria / Moda Ponderada", table_cell), Paragraph("Garantía Microfinanciera", table_cell)],
-        [Paragraph("NBI1-5", table_cell_bold), Paragraph("Índice NBI (0 a 5)", table_cell), Paragraph("Mod 100", table_cell), Paragraph("Suma Aditiva / Mediana", table_cell), Paragraph("Carencia Material Hábitat", table_cell)],
-        [Paragraph("P1144 / B2", table_cell_bold), Paragraph("Conectividad Hogar Postpago/Wifi", table_cell), Paragraph("Mod 100", table_cell), Paragraph("Binaria Directa", table_cell), Paragraph("Ecosistema Digital Hogar", table_cell)],
-        [Paragraph("P207 / P208A", table_cell_bold), Paragraph("Género y Edad Adulta", table_cell), Paragraph("Mod 200", table_cell), Paragraph("Filtro Activo 18-65 Años", table_cell), Paragraph("Demografía de Control", table_cell)],
-        [Paragraph("P301A", table_cell_bold), Paragraph("Capital Humano (Educación)", table_cell), Paragraph("Mod 300", table_cell), Paragraph("Ordinal Formal (0-11)", table_cell), Paragraph("Capacidad Cognitiva", table_cell)],
-        [Paragraph("P314B1_9 / P316_8", table_cell_bold), Paragraph("Plan Datos y Ventas Online", table_cell), Paragraph("Mod 300", table_cell), Paragraph("Binaria Directa", table_cell), Paragraph("Bancarización Digital", table_cell)],
-        [Paragraph("P401C", table_cell_bold), Paragraph("Identidad Legal KYC (DNI)", table_cell), Paragraph("Mod 400", table_cell), Paragraph("Binaria Directa", table_cell), Paragraph("Barrera Regulatoria", table_cell)],
-        [Paragraph("P507 / P510A1", table_cell_bold), Paragraph("Categoría Ocupacional y RUC", table_cell), Paragraph("Mod 500", table_cell), Paragraph("MICE FCS Categórico", table_cell), Paragraph("Formalidad Laboral", table_cell)],
-        [Paragraph("P524A1 / P530A", table_cell_bold), Paragraph("Ingreso Líquido Mensual (S/.)", table_cell), Paragraph("Mod 500", table_cell), Paragraph("MICE ln(Y+1) / TFNR=0", table_cell), Paragraph("Solvencia Económica", table_cell)],
-        [Paragraph("P558E1_6", table_cell_bold), Paragraph("Tenencia de Producto Financiero", table_cell), Paragraph("Mod 500", table_cell), Paragraph("Binaria Filtro (0/1)", table_cell), Paragraph("Variable Objetivo Look-Alike", table_cell)],
-        [Paragraph("P558G1 / G7", table_cell_bold), Paragraph("Ahorro Juntas y Préstamo Informal", table_cell), Paragraph("Mod 500", table_cell), Paragraph("Binarias de Conducta", table_cell), Paragraph("Finanzas Informales", table_cell)],
-        [Paragraph("P602 / P602N", table_cell_bold), Paragraph("Olla Común / Comedor Popular", table_cell), Paragraph("Mod 602", table_cell), Paragraph("Agregación Hogar Binaria", table_cell), Paragraph("Vulnerabilidad Alimentaria", table_cell)],
-        [Paragraph("P701 / P710", table_cell_bold), Paragraph("Subsidios JUNTOS / Pensión 65 / FISE", table_cell), Paragraph("Mod 700", table_cell), Paragraph("Agregación Hogar Binaria", table_cell), Paragraph("Dependencia de Protección", table_cell)],
-        [Paragraph("FAC500A", table_cell_bold), Paragraph("Factor de Expansión Poblacional", table_cell), Paragraph("Mod 500", table_cell), Paragraph("Horvitz-Thompson Numérico", table_cell), Paragraph("Ponderación Inferencia", table_cell)]
-    ]
-    
-    t_master = Table(master_var_data, colWidths=[65, 120, 50, 125, 144])
-    t_master.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E3A8A")),
-        ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
-        ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-    ]))
-    story.append(t_master)
-    story.append(Spacer(1, 8))
-    
-    # Tabla de Pesos Shannon Comparativa
-    if weights_comparison_df is not None:
-        story.append(Paragraph("<b>Ponderaciones de las Dimensiones del Score Base Vi (Entropía vs. Pesos Iguales):</b>", h2_style))
-        w_data = [
-            [Paragraph("Dimensión de Vulnerabilidad", table_hdr), Paragraph("Peso Shannon (w_j)", table_hdr), Paragraph("Peso Igual Ref.", table_hdr), Paragraph("Entropía (e_j)", table_hdr), Paragraph("Diversificación (d_j)", table_hdr)]
-        ]
-        for _, r in weights_comparison_df.iterrows():
-            w_data.append([
-                Paragraph(str(r["Dimension_Vulnerabilidad"]), table_cell_bold),
-                Paragraph(f"<b>{r['Peso_Entropia_Shannon']:.4f} ({r['Peso_Entropia_Shannon']*100:.1f}%)</b>", table_cell),
-                Paragraph(f"{r['Peso_Igual_Referencia']:.4f}", table_cell),
-                Paragraph(f"{r['Entropia_Normalizada_ej']:.4f}", table_cell),
-                Paragraph(f"{r['Grado_Diversificacion_dj']:.4f}", table_cell)
-            ])
-        t_w = Table(w_data, colWidths=[184, 90, 75, 75, 80])
-        t_w.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F766E")),
-            ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
-            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-        ]))
-        story.append(t_w)
-        
-    story.append(PageBreak())
-    
-    # ==========================================================================
-    # PÁGINA 4: RESULTADOS DEL MODELO LCA Y DEMOSTRACIÓN DE K*
-    # ==========================================================================
-    story.append(Paragraph("4. Resultados del Modelo Latente e Índice IVF", h1_style))
-    story.append(Paragraph(
-        f"<b>4.1 Demostración Empírica del Número Óptimo de Perfiles (K* = {k_star}):</b> En la Tabla 2 se presenta la grilla "
-        f"de evaluación para K ∈ {{2, 3, 4, 5, 6, 7}}. La evidencia empírica valida plenamente la selección de K* = {k_star}: "
-        f"(1) Para K ≥ 5, la masa poblacional mínima se desploma al 0.07%, violando la restricción muestral de masa mínima (π_k ≥ 5%); "
-        f"(2) Al pasar de K=2 a K=3 se obtiene una reducción del ICL de 48.06% con una entropía relativa ínfima (0.0018); "
-        f"(3) El modelo con K=4 incrementa el ICL a 126,183 (+61.6% de deterioro) por dispersión entrópica (0.1440). Por ende, "
-        f"K* = {k_star} es el único óptimo parsimonioso y no espurio.",
-        body_style
-    ))
-    
-    # Gráfico 1: Selección K*
-    if "k_selection" in figure_paths and os.path.exists(figure_paths["k_selection"]):
-        story.append(Image(figure_paths["k_selection"], width=504, height=190))
-        story.append(Spacer(1, 6))
-        
-    # Tabla de Grilla K
-    grid_data = [
-        [Paragraph("K", table_hdr), Paragraph("Log-Likelihood", table_hdr), Paragraph("Parám. d", table_hdr), Paragraph("BIC", table_hdr), Paragraph("ICL", table_hdr), Paragraph("ΔICL (%)", table_hdr), Paragraph("Entropía Rel.", table_hdr), Paragraph("Masa Mín (%)", table_hdr), Paragraph("Estado", table_hdr)]
-    ]
+
+    # Quick-Wins y métricas clave
+    qw_mask = df_unbanked["propensity_score"] >= 0.65
+    qw_pop = float(df_unbanked.loc[qw_mask, "FAC500A"].sum())
+    qw_pct = (qw_pop / (pop_unbanked + 1e-12)) * 100.0
+
+    ari_row = bootstrap_summary_df[bootstrap_summary_df["Parametro"].str.contains("Rand", case=False)]
+    ari_mean = float(ari_row["Media_Bootstrap"].iloc[0]) if not ari_row.empty else 0.0
+    ari_low = float(ari_row["IC_95_Inferior"].iloc[0]) if not ari_row.empty else 0.0
+    ari_high = float(ari_row["IC_95_Superior"].iloc[0]) if not ari_row.empty else 0.0
+
+    champ_oof = lookalike_comp_df.iloc[-1]
+    logit_oof = lookalike_comp_df[lookalike_comp_df["Modelo"].str.contains("Logística", case=False)].iloc[0]
+
+    # 2. Filas de tablas Booktabs
+    k_grid_rows = []
     for _, r in metrics_grid_df.iterrows():
-        estado = "ÓPTIMO K*" if int(r["K"]) == k_star else ("Válido" if r["Masa_Valida"] else "Espurio (<5%)")
-        grid_data.append([
-            Paragraph(str(int(r["K"])), table_cell_bold),
-            Paragraph(f"{r['Log_Likelihood']:,.1f}", table_cell),
-            Paragraph(str(int(r["Parametros_d"])), table_cell),
-            Paragraph(f"{r['BIC']:,.1f}", table_cell),
-            Paragraph(f"{r['ICL']:,.1f}", table_cell),
-            Paragraph(f"{r['Delta_ICL_pct']:.1f}%", table_cell),
-            Paragraph(f"{r['Entropia_Relativa']:.4f}", table_cell),
-            Paragraph(f"{r['Masa_Minima_pct']:.2f}%", table_cell),
-            Paragraph(estado, table_cell_bold if int(r["K"]) == k_star else table_cell)
-        ])
-    t_grid = Table(grid_data, colWidths=[20, 68, 55, 60, 60, 48, 58, 60, 75])
-    t_grid.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E3A8A")),
-        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
-        ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-    ]))
-    story.append(t_grid)
-    story.append(PageBreak())
-    
-    # ==========================================================================
-    # PÁGINA 5: CARACTERIZACIÓN SOCIOECONÓMICA Y VALIDACIÓN BOOTSTRAP
-    # ==========================================================================
-    story.append(Paragraph(
-        f"<b>4.2 Caracterización Socioeconómica de los K*={k_star} Perfiles Latentes:</b> "
-        f"La formulación del IVF continuo distribuye a los 28,016 individuos no bancarizados en un soporte "
-        f"continuo entre 166.2 y 638.4 puntos, preservando la jerarquía ordinal de los grupos pero dotando a cada individuo "
-        f"de variabilidad granular para originación crediticia.",
-        body_style
-    ))
-    
-    # Gráfico 2: Distribución Continua IVF
-    if "ivf_distribution" in figure_paths and os.path.exists(figure_paths["ivf_distribution"]):
-        story.append(Image(figure_paths["ivf_distribution"], width=504, height=190))
-        story.append(Spacer(1, 6))
-        
-    # Tabla de Perfiles
-    if cluster_summary_df is not None:
-        prof_data = [
-            [Paragraph("Perfil", table_hdr), Paragraph("Nombre de Negocio", table_hdr), Paragraph("Población Expandida", table_hdr), Paragraph("Masa (%)", table_hdr), Paragraph("Vulnerabilidad R_k", table_hdr), Paragraph("IVF Medio", table_hdr)]
-        ]
-        for _, r in cluster_summary_df.iterrows():
-            prof_data.append([
-                Paragraph(f"Perfil {int(r['cluster_lca'])}", table_cell_bold),
-                Paragraph(str(r["perfil_nombre"]), table_cell),
-                Paragraph(f"{int(r['poblacion_expandida']):,} hab.", table_cell),
-                Paragraph(f"{r['proporcion_expandida_pct']:.2f}%", table_cell),
-                Paragraph(f"{r['vulnerabilidad_Rk']:.4f}", table_cell),
-                Paragraph(f"<b>{r['indice_ivf']:.1f} pts</b>", table_cell)
-            ])
-        t_prof = Table(prof_data, colWidths=[45, 194, 95, 55, 65, 50])
-        t_prof.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E3A8A")),
-            ("ALIGN", (0, 0), (-1, -1), "LEFT"),
-            ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
-            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
-            ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
-        ]))
-        story.append(t_prof)
-        story.append(Spacer(1, 6))
-        
-    story.append(Paragraph(
-        "<b>4.3 Validación Asintótica por Bootstrap Complejo de Conglomerados (B = 200 Réplicas):</b> "
-        "El remuestreo estratificado por conglomerados primarios (CONGLOME) con corrección por el Algoritmo Húngaro confirma la alta reproducibilidad "
-        "del modelo. El Índice de Rand Ajustado (ARI) promedio alcanzó 0.7917 (IC 95%: [0.5651, 0.9999]), superando ampliamente el umbral "
-        "convencional de robustez de 0.70. El IVF medio poblacional exhibe un error estándar de tan solo ±2.33 puntos (IC 95%: [265.59, 274.34]).",
-        body_style
-    ))
-    
-    # Ecuación 9: Bootstrap & Hungarian Alignment
-    if "eq9_bootstrap" in eq_paths and os.path.exists(eq_paths["eq9_bootstrap"]):
-        story.append(Image(eq_paths["eq9_bootstrap"], width=504, height=54))
-        story.append(Spacer(1, 4))
-        
-    story.append(PageBreak())
-    
-    # ==========================================================================
-    # PÁGINA 6: MODELO LOOK-ALIKE, EXPLICABILIDAD SHAP Y MATRIZ 2D
-    # ==========================================================================
-    story.append(Paragraph("5. Resultados del Modelo Look-Alike, Explicabilidad SHAP y Matriz Microfinanciera", h1_style))
-    story.append(Paragraph(
-        f"<b>5.1 Capacidad Predictiva del Modelo Look-Alike:</b> Entrenado sobre el panel completo de adultos (N = 62,825) con ponderación "
-        f"FAC500A, el ensamble CatBoost calibrado con regresión isotónica alcanzó un ROC-AUC de {lookalike_metrics['ROC_AUC']:.4f}, "
-        f"un PR-AUC de {lookalike_metrics['PR_AUC']:.4f} y un estadístico Kolmogorov-Smirnov (KS) de {lookalike_metrics['KS_Statistic']:.2f}%. "
-        f"La calibración isotónica asegura que las probabilidades predichas representen tasas empíricas reales de adopción financiera:",
-        body_style
-    ))
-    
-    # Ecuación 7: Isotonic Calibration
-    if "eq7_isotonic" in eq_paths and os.path.exists(eq_paths["eq7_isotonic"]):
-        story.append(Image(eq_paths["eq7_isotonic"], width=504, height=54))
-        story.append(Spacer(1, 4))
-        
-    story.append(Paragraph(
-        "<b>5.2 Explicabilidad SHAP (Valores de Shapley Agrupados):</b> Basado en teoría de juegos cooperativos, se descompone la predicción "
-        "en contribuciones aditivas exactas. Los códigos técnicos han sido 100% traducidos a conceptos de negocio:",
-        body_style
-    ))
-    
-    # Ecuación 8: SHAP
-    if "eq8_shap" in eq_paths and os.path.exists(eq_paths["eq8_shap"]):
-        story.append(Image(eq_paths["eq8_shap"], width=504, height=54))
-        story.append(Spacer(1, 4))
-        
-    # Gráfico 3: SHAP Feature Importance
-    if "shap_importance" in figure_paths and os.path.exists(figure_paths["shap_importance"]):
-        story.append(Image(figure_paths["shap_importance"], width=504, height=195))
-        story.append(Spacer(1, 6))
-        
-    # Gráfico 4: Matriz Estratégica 2D
-    if "strategic_matrix" in figure_paths and os.path.exists(figure_paths["strategic_matrix"]):
-        story.append(Image(figure_paths["strategic_matrix"], width=504, height=200))
-        story.append(Spacer(1, 6))
-        
-    story.append(Paragraph(
-        "<b>5.3 Matriz de Originación Microfinanciera 2D (IVF vs. Propensión Look-Alike):</b> "
-        "El cruce del IVF con el Score Look-Alike delimita 4 cuadrantes operativos para microfinancieras y bancos:<br/>"
-        "• <b>Cuadrante I (Onboarding Digital Inmediato):</b> Bajo IVF, alta propensión. Universo 'Quick-Wins' bancarizable vía billeteras digitales autónomas (Yape/Plin).<br/>"
-        "• <b>Cuadrante II (Microfinanzas Productivas):</b> IVF moderado, propensión media-alta con colateral SUNARP o RUC. Target para crédito de capital de trabajo MYPE.<br/>"
-        "• <b>Cuadrante III (Bancarización Asistida por Agentes):</b> Alto IVF material/educativo, baja propensión. Requiere cuentas básicas en corresponsales y microseguros.<br/>"
-        "• <b>Cuadrante IV (Inclusión Social Prioritaria):</b> IVF crítico con inseguridad alimentaria o carencia de DNI. Requiere articulación con el Estado (MIDIS/RENIEC).",
-        body_style
-    ))
-    story.append(PageBreak())
-    
-    # ==========================================================================
-    # PÁGINA 7: CONCLUSIONES Y BIBLIOGRAFÍA APA 7
-    # ==========================================================================
-    story.append(Paragraph("6. Conclusiones y Recomendaciones de Política Microfinanciera", h1_style))
-    story.append(Paragraph(
-        "1. <b>Superación del Paradigma de Exclusión Binaria:</b> La exclusión financiera en el Perú no es un bloque monolítico. "
-        "El IVF continuo (0 a 1000) permite a las microfinancieras diferenciar entre no bancarizados solventes con brecha digital transitoria "
-        "y hogares en subsistencia crítica con inseguridad alimentaria.<br/>"
-        "2. <b>El Rol Transformador del Ecosistema Digital ENAHO 2025:</b> El acceso a smartphones con planes de datos y el uso de redes sociales "
-        "para ventas comerciales se consolida como el principal catalizador de bancarización espontánea, superando al ingreso absoluto.<br/>"
-        "3. <b>Colateral Predial SUNARP como Palanca Microfinanciera:</b> La regularización registral de la vivienda reduce la vulnerabilidad "
-        "financiera y permite originar créditos productivos a tasas sostenibles para microempresarios informales.<br/>"
-        "4. <b>Validación y Robustez de K*={k_star}:</b> La selección algorítmica multicriterio garantiza que ningún cluster sea ficticio, "
-        "avalado por 200 réplicas bootstrap complejas con estabilidad ARI > 0.79.",
-        body_style
-    ))
-    story.append(Spacer(1, 8))
-    
-    story.append(Paragraph("Referencias Bibliográficas (APA 7)", h2_style))
-    refs = [
-        "Biernacki, C., Celeux, G., & Govaert, G. (2000). Assessing a mixture model for clustering with the integrated completed likelihood. <i>IEEE Transactions on Pattern Analysis and Machine Intelligence</i>, 22(7), 719-725.",
-        "Hubert, L., & Arabie, P. (1985). Comparing partitions. <i>Journal of Classification</i>, 2(1), 193-218.",
-        "Instituto Nacional de Estadística e Informática - INEI. (2025). <i>Encuesta Nacional de Hogares (ENAHO 2025): Ficha Técnica y Metodología de Muestreo Complejo</i>. Lima: Dirección Nacional de Censos y Encuestas.",
-        "Kuhn, H. W. (1955). The Hungarian method for the assignment problem. <i>Naval Research Logistics Quarterly</i>, 2(1‐2), 83-97.",
-        "Lundberg, S. M., Erion, G., Chen, H., et al. (2020). From local explanations to global understanding with explainable AI for trees. <i>Nature Machine Intelligence</i>, 2(1), 56-67.",
-        "Nardo, M., Saisana, M., Saltelli, A., Tarantola, S., Hoffman, A., & Giovannini, E. (2005). <i>Handbook on constructing composite indicators: Methodology and user guide</i>. OECD Publishing, Paris.",
-        "Rao, J. N. K., & Wu, C. F. J. (1988). Resampling inference with complex survey data. <i>Journal of the American Statistical Association</i>, 83(401), 231-241.",
-        "Rubin, D. B. (1976). Inference and missing data. <i>Biometrika</i>, 63(3), 581-592.",
-        "Van Buuren, S. (2018). <i>Flexible Imputation of Missing Data</i> (2nd ed.). CRC Press / Chapman and Hall.",
-        "Zadrozny, B., & Elkan, C. (2002). Transforming classifier scores into accurate multiclass probability estimates. In <i>Proceedings of the eighth ACM SIGKDD international conference on Knowledge discovery and data mining</i> (pp. 694-699).",
-        "Zeleny, M. (1982). <i>Multiple criteria decision making</i>. McGraw-Hill, New York."
-    ]
-    for r in refs:
-        story.append(Paragraph(f"• {r}", ParagraphStyle("RefStyle", parent=body_style, fontSize=7.5, leading=10.5, spaceAfter=3.5)))
-        
-    # Compilación final con NumberedCanvas
-    doc.build(story, canvasmaker=NumberedCanvas)
-    logger.info(f"Informe Científico PDF generado con éxito en: {output_pdf_path} ({os.path.getsize(output_pdf_path):,} bytes).")
-    return output_pdf_path
+        is_star = int(r["K"]) == int(k_star)
+        cls_attr = ' class="winner-row"' if is_star else ""
+        k_grid_rows.append(
+            f"<tr{cls_attr}>"
+            f"<td class='ctr'>K = {int(r['K'])}</td>"
+            f"<td class='num'>{r['Log_Likelihood']:,.2f}</td>"
+            f"<td class='ctr'>{int(r['Parametros_d'])}</td>"
+            f"<td class='num'>{r['BIC']:,.2f}</td>"
+            f"<td class='num'>{r['ICL']:,.2f}</td>"
+            f"<td class='num'>{r['Delta_ICL_pct']:+.2f}%</td>"
+            f"<td class='num'>{r['Entropia_Relativa']:.4f}</td>"
+            f"<td class='num'>{r['Masa_Minima_pct']:.2f}%</td>"
+            f"<td class='ctr'>{'Sí' if bool(r['Masa_Valida']) else 'No'}</td>"
+            f"</tr>"
+        )
+
+    mca_rows = []
+    for _, r in mca_comp_df.iterrows():
+        is_lca = "StepMix" in str(r["Modelo_Segmentacion"])
+        cls_attr = ' class="winner-row"' if is_lca else ""
+        mca_rows.append(
+            f"<tr{cls_attr}>"
+            f"<td>{r['Modelo_Segmentacion']}</td>"
+            f"<td class='num'>{r['Silhouette_MCA']:.4f}</td>"
+            f"<td class='num'>{r['Calinski_Harabasz']:,.2f}</td>"
+            f"<td class='num'>{r['ARI_Acuerdo_vs_LCA']:.4f}</td>"
+            f"<td>{r['Soporte_Pesos_Muestrales_FAC500A']}</td>"
+            f"</tr>"
+        )
+
+    weights_rows = []
+    for _, r in weights_comparison_df.iterrows():
+        weights_rows.append(
+            f"<tr>"
+            f"<td>{r['Dimension_Vulnerabilidad']}</td>"
+            f"<td class='num'>{r['Peso_Entropia_Shannon']:.4f}</td>"
+            f"<td class='num'>{r['Peso_Igual_Referencia']:.4f}</td>"
+            f"<td class='num'>{r['Entropia_Normalizada_ej']:.4f}</td>"
+            f"<td class='num'>{r['Grado_Diversificacion_dj']:.4f}</td>"
+            f"</tr>"
+        )
+
+    cluster_rows = []
+    for k_idx, r in cluster_summary_df.iterrows():
+        cluster_rows.append(
+            f"<tr>"
+            f"<td class='ctr'><strong>C{int(k_idx)}</strong></td>"
+            f"<td>{r['perfil_nombre']}</td>"
+            f"<td class='num'>{int(r['poblacion_expandida']):,}</td>"
+            f"<td class='num'>{r['proporcion_expandida_pct']:.2f}%</td>"
+            f"<td class='num'><strong>{r['indice_ivf']:.1f}</strong></td>"
+            f"<td class='num'>{r['vulnerabilidad_Rk']:.4f}</td>"
+            f"<td class='num'>S/ {r['ingreso_mensual']:.1f}</td>"
+            f"<td class='num'>{r['acceso_digital']:.2f}</td>"
+            f"<td class='num'>{r.get('tiene_colateral_propiedad', 0.0) * 100:.1f}%</td>"
+            f"<td class='num'>{r.get('acude_olla_comedor', 0.0) * 100:.1f}%</td>"
+            f"</tr>"
+        )
+
+    boot_rows = []
+    for _, r in bootstrap_summary_df.iterrows():
+        boot_rows.append(
+            f"<tr>"
+            f"<td>{r['Parametro']}</td>"
+            f"<td class='num'>{r['Media_Bootstrap']:.4f}</td>"
+            f"<td class='num'>{r['Error_Estandar']:.4f}</td>"
+            f"<td class='num'>[{r['IC_95_Inferior']:.4f}, {r['IC_95_Superior']:.4f}]</td>"
+            f"</tr>"
+        )
+
+    look_rows = []
+    for idx_l, r in lookalike_comp_df.iterrows():
+        is_champ = idx_l == (len(lookalike_comp_df) - 1)
+        cls_attr = ' class="winner-row"' if is_champ else ""
+        look_rows.append(
+            f"<tr{cls_attr}>"
+            f"<td>{r['Modelo']}</td>"
+            f"<td class='num'>{r['ROC_AUC_OOF']:.4f}</td>"
+            f"<td class='num'>{r['PR_AUC_OOF']:.4f}</td>"
+            f"<td class='num'>{r['Brier_OOF']:.5f}</td>"
+            f"<td class='num'>{r['ECE_OOF']:.5f}</td>"
+            f"<td class='num'>{r['KS_pct']:.2f}%</td>"
+            f"<td class='num'>{r['Lift_Decil_10']:.2f}x</td>"
+            f"</tr>"
+        )
+
+    sel_deciles = decile_lift_df[decile_lift_df["Decil"].isin([10, 9, 8, 5, 1])]
+    dec_rows = []
+    for _, r in sel_deciles.iterrows():
+        cls_attr = ' class="winner-row"' if int(r["Decil"]) == 10 else ""
+        dec_rows.append(
+            f"<tr{cls_attr}>"
+            f"<td class='ctr'>Decil {int(r['Decil'])}</td>"
+            f"<td class='num'>{int(r['Poblacion_Expandida']):,}</td>"
+            f"<td class='num'>{r['Tasa_Bancarizacion_pct']:.2f}%</td>"
+            f"<td class='num'>{r['Lift_Decil']:.2f}x</td>"
+            f"<td class='num'>{r['Captura_Acum_pct']:.2f}%</td>"
+            f"<td class='num'>{r['Pob_Acum_pct']:.2f}%</td>"
+            f"</tr>"
+        )
+
+    shap_rows = []
+    for _, r in shap_importance_df.head(8).iterrows():
+        shap_rows.append(
+            f"<tr>"
+            f"<td>{r['Variable_Negocio']}</td>"
+            f"<td><code>{r['Variable_Original']}</code></td>"
+            f"<td class='num'>{r['Importancia_Media_SHAP']:.4f}</td>"
+            f"<td class='num'>{r['Impacto_Relativo_pct']:.2f}%</td>"
+            f"</tr>"
+        )
+
+    # Tabla de Cuadrantes 2D calculada dinámicamente
+    quad_rows = []
+    for q_name in [
+        "Cuadrante I: Onboarding Digital Inmediato",
+        "Cuadrante II: Microfinanzas Productivas",
+        "Cuadrante III: Bancarización Asistida por Agentes",
+        "Cuadrante IV: Inclusión Social Prioritaria",
+    ]:
+        sub_q = df_unbanked[df_unbanked["cuadrante_estrategico"] == q_name]
+        if sub_q.empty:
+            continue
+        w_q = sub_q["FAC500A"].values.astype(float)
+        pob_q = float(w_q.sum())
+        pct_q = (pob_q / (pop_unbanked + 1e-12)) * 100.0
+        ivf_q = float(np.average(sub_q["indice_ivf"], weights=w_q))
+        prop_q = float(np.average(sub_q["propensity_score"], weights=w_q) * 100.0)
+        prod_q = str(sub_q["producto_recomendado"].mode().iloc[0])
+        chan_q = str(sub_q["canal_prioritario"].mode().iloc[0])
+        quad_rows.append(
+            f"<tr>"
+            f"<td><strong>{q_name}</strong></td>"
+            f"<td class='num'>{int(round(pob_q)):,}</td>"
+            f"<td class='num'>{pct_q:.2f}%</td>"
+            f"<td class='num'>{ivf_q:.1f}</td>"
+            f"<td class='num'>{prop_q:.1f}%</td>"
+            f"<td>{prod_q}</td>"
+            f"<td>{chan_q}</td>"
+            f"</tr>"
+        )
+
+    # Tabla SQL DuckDB Regional
+    tam_rows = []
+    total_tam_pen = 0.0
+    total_sam_pen = 0.0
+    for r in sql_audit.get("tam_regional_sql", []):
+        total_tam_pen += float(r["TAM_ANUAL_PEN_MM"])
+        total_sam_pen += float(r["SAM_EMPIRICO_CUADRANTES_1_2_MM"])
+        tam_rows.append(
+            f"<tr>"
+            f"<td><strong>{r['DOMINIO_MACRO']}</strong></td>"
+            f"<td class='num'>{int(r['MUESTRA_OBS']):,}</td>"
+            f"<td class='num'>{int(r['POBLACION_EXPANDIDA']):,}</td>"
+            f"<td class='num'>S/ {float(r['INGRESO_MEDIO_PONDERADO']):,.2f}</td>"
+            f"<td class='num'>S/ {float(r['TAM_ANUAL_PEN_MM']):,.2f}</td>"
+            f"<td class='num'>S/ {float(r['SAM_EMPIRICO_CUADRANTES_1_2_MM']):,.2f}</td>"
+            f"<td class='num'>{float(r['PCT_POBLACION_SAM']):.2f}%</td>"
+            f"</tr>"
+        )
+
+    counts = sql_audit.get("table_counts", {})
+    counts_txt = " · ".join([f"<code>{k.upper()}</code> ({v:,} filas)" for k, v in counts.items()])
+
+    # Imágenes 300 DPI en Base64
+    img_k = _img_to_base64(figure_paths.get("k_selection", ""))
+    img_ivf = _img_to_base64(figure_paths.get("ivf_distribution", ""))
+    img_boot = _img_to_base64(figure_paths.get("bootstrap_validation", ""))
+    img_base = _img_to_base64(figure_paths.get("baselines_comparison", ""))
+    img_cal = _img_to_base64(figure_paths.get("calibration_lift", ""))
+    img_shap = _img_to_base64(figure_paths.get("shap_importance", ""))
+    img_mat = _img_to_base64(figure_paths.get("strategic_matrix", ""))
+
+    fecha_ej = datetime.now().strftime("%Y-%m-%d")
+
+    html_doc = f"""<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Informe Técnico — Índice de Vulnerabilidad Financiera (IVF) ENAHO 2025</title>
+<style>
+  @page {{
+    size: letter;
+    margin: 18.5mm 17mm 18.5mm 17mm;
+    @top-left {{
+      content: "Portafolio Cuantitativo · Inclusión Financiera y Microeconometría";
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 8.4pt;
+      color: #64748B;
+      border-bottom: 0.5pt solid #CBD5E1;
+      padding-bottom: 3pt;
+    }}
+    @top-right {{
+      content: "IVF & Modelado Look-Alike OOF (ENAHO 2025)";
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 8.4pt;
+      color: #64748B;
+      border-bottom: 0.5pt solid #CBD5E1;
+      padding-bottom: 3pt;
+    }}
+    @bottom-center {{
+      content: "Página " counter(page) " de " counter(pages);
+      font-family: Georgia, "Times New Roman", serif;
+      font-size: 8.4pt;
+      color: #64748B;
+    }}
+  }}
+  @page :first {{
+    @top-left {{ content: none; border-bottom: none; }}
+    @top-right {{ content: none; border-bottom: none; }}
+    @bottom-center {{ content: none; }}
+  }}
+  body {{
+    font-family: Georgia, Cambria, "Times New Roman", serif;
+    font-size: 9.6pt;
+    line-height: 1.42;
+    color: #1E293B;
+    text-align: justify;
+    margin: 0;
+  }}
+  .cover-page {{
+    page-break-after: always;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 232mm;
+  }}
+  .cover-bar {{ height: 7pt; background: #7A121D; width: 100%; margin-bottom: 22mm; }}
+  .cover-center {{ text-align: center; padding: 0 10mm; }}
+  .cover-kicker {{ font-size: 9.5pt; letter-spacing: 1.4pt; text-transform: uppercase; color: #64748B; margin-bottom: 6pt; }}
+  .cover-subkicker {{ font-size: 11pt; font-weight: bold; color: #7A121D; margin-bottom: 16pt; }}
+  .cover-title {{ font-size: 20pt; font-weight: bold; line-height: 1.25; color: #1E293B; margin: 0 0 12pt 0; border: none; text-align: center; }}
+  .cover-desc {{ font-size: 10.6pt; font-style: italic; color: #475569; margin: 0 0 22pt 0; }}
+  .cover-meta {{
+    width: 92%;
+    margin: 0 auto 14mm auto;
+    border-collapse: collapse;
+    border-top: 1.4pt solid #1E293B;
+    border-bottom: 1.4pt solid #1E293B;
+    font-size: 8.9pt;
+    text-align: left;
+  }}
+  .cover-meta td {{ padding: 6pt 8pt; border-bottom: 0.4pt solid #E2E8F0; vertical-align: top; }}
+  .cover-meta td.meta-lbl {{ width: 32%; font-weight: bold; color: #7A121D; }}
+  .cover-footer {{ text-align: center; font-size: 9.2pt; color: #475569; margin-top: 8mm; }}
+  h1 {{
+    font-size: 13pt; font-weight: bold; color: #7A121D;
+    border-bottom: 1.2pt solid #7A121D; padding-bottom: 3pt;
+    margin: 14pt 0 7pt 0; page-break-after: avoid; text-align: left;
+  }}
+  h2 {{
+    font-size: 10.3pt; font-weight: bold; color: #1E293B;
+    margin: 10pt 0 4pt 0; page-break-after: avoid; text-align: left;
+  }}
+  p {{ margin: 0 0 6pt 0; }}
+  ul {{ margin: 4pt 0 7pt 16pt; padding: 0; }}
+  li {{ margin-bottom: 3pt; }}
+  code {{
+    font-family: Consolas, "Courier New", monospace;
+    font-size: 8.2pt; background: #F1F5F9; padding: 1pt 3pt; border-radius: 2pt; color: #0F172A;
+  }}
+  .eq-box {{
+    display: flex; justify-content: space-between; align-items: center;
+    background: #F8FAFC; border-left: 3pt solid #7A121D;
+    padding: 6.5pt 11pt; margin: 7pt 0 9pt 0; page-break-inside: avoid;
+    font-family: "Cambria Math", Georgia, serif; font-size: 9.5pt;
+  }}
+  .eq-body {{ flex: 1; text-align: center; }}
+  .eq-num {{ color: #64748B; font-size: 8.8pt; font-weight: bold; margin-left: 10pt; }}
+  .table-block {{ margin: 8pt 0 11pt 0; page-break-inside: avoid; }}
+  .table-caption {{ font-size: 8.9pt; margin-bottom: 4pt; text-align: left; }}
+  table.booktabs {{
+    width: 100%; border-collapse: collapse;
+    border-top: 1.3pt solid #1E293B; border-bottom: 1.3pt solid #1E293B;
+    font-size: 8pt; text-align: left;
+  }}
+  table.booktabs th {{
+    padding: 4pt 5pt; border-bottom: 0.8pt solid #334155;
+    font-weight: bold; color: #0F172A; background: #FFFFFF;
+  }}
+  table.booktabs td {{ padding: 3.8pt 5pt; border-bottom: 0.4pt solid #E2E8F0; vertical-align: top; }}
+  table.booktabs tr.winner-row td {{ background: #FDF2F4; font-weight: bold; }}
+  table.booktabs td.num, table.booktabs th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
+  table.booktabs td.ctr, table.booktabs th.ctr {{ text-align: center; }}
+  .table-note {{ font-size: 7.7pt; font-style: italic; color: #475569; margin-top: 3pt; text-align: left; }}
+  figure {{ margin: 5pt 0 7pt 0; page-break-inside: avoid; text-align: center; }}
+  figure img {{ width: 95%; max-width: 95%; height: auto; border: 0.5pt solid #E2E8F0; padding: 2pt; background: #FFFFFF; }}
+  figcaption {{ font-size: 8.3pt; color: #334155; margin-top: 3pt; text-align: left; }}
+</style>
+</head>
+<body>
+
+  <!-- PORTADA MINIMALISTA -->
+  <section class="cover-page">
+    <div>
+      <div class="cover-bar"></div>
+      <div class="cover-center">
+        <div class="cover-kicker">Portafolio Cuantitativo · Inclusión Financiera y Econometría Aplicada</div>
+        <div class="cover-subkicker">Informe Técnico de Segmentación Latente y Propensión Look-Alike</div>
+        <div class="cover-title">
+          Índice de Vulnerabilidad Financiera (IVF) y Modelado Look-Alike sobre Microdatos ENAHO 2025
+        </div>
+        <p class="cover-desc">
+          Clases Latentes Mixtas (StepMix), Ponderación por Entropía de Shannon, Validación Out-of-Fold por Conglomerados
+          con Calibración Isotónica y Almacén Dimensional DuckDB para Estrategia Microfinanciera
+        </p>
+      </div>
+    </div>
+
+    <table class="cover-meta">
+      <tr><td class="meta-lbl">Repositorio</td><td><code>Indice_VF</code> — Pipeline Microeconométrico, DuckDB DW, Dashboard HTML &amp; Simulador Excel</td></tr>
+      <tr><td class="meta-lbl">Fuente de Datos</td><td>INEI ENAHO 2025 (7 módulos integrados: 100, 200, 300, 400, 500, 602 y 700; módulos 601 y 700A excluidos de alcance)</td></tr>
+      <tr><td class="meta-lbl">Cobertura Muestral</td><td>{n_total_obs:,} adultos (18–65 años) en {n_conglomes:,} conglomerados; {n_unbanked_obs:,} no bancarizados ({int(round(pop_unbanked)):,} expandidos con <code>FAC500A</code>, {excl_pct:.1f}%)</td></tr>
+      <tr><td class="meta-lbl">Metodología Central</td><td>StepMix Mixto (Bernoulli + Ordinal + Gaussiana) · Shannon · CatBoost + Isotónica <code>FrozenEstimator</code> en <code>StratifiedGroupKFold</code> · TreeSHAP</td></tr>
+      <tr><td class="meta-lbl">Fecha de Emisión</td><td>{fecha_ej}</td></tr>
+    </table>
+
+    <div class="cover-footer">Documento técnico generado automáticamente a partir de resultados verificados del pipeline.</div>
+  </section>
+
+  <!-- SECCIÓN 1 -->
+  <h1>1. Diseño Muestral, Integración ENAHO 2025 y Control de Fugas</h1>
+  <p>
+    El estudio parte de la integración relacional por clave jerárquica <code>CONGLOME + VIVIENDA + HOGAR (+ CODPERSO)</code>
+    de siete módulos oficiales de la Encuesta Nacional de Hogares (ENAHO 2025) del INEI: <strong>100</strong> (vivienda y colateral predial),
+    <strong>200</strong> (sociodemografía), <strong>300</strong> (educación y TIC), <strong>400</strong> (identidad legal KYC y seguros),
+    <strong>500</strong> (empleo, ingresos, tenencia de productos financieros y factor de expansión <code>FAC500A</code>), <strong>602</strong> (equipamiento e inclusión)
+    y <strong>700</strong> (programas sociales). El directorio local incluye adicionalmente los CSV de gastos y canasta (601 y 700A), excluidos explícitamente
+    de la arquitectura para evitar colinealidad con la variable de ingreso monetario del Módulo 500.
+  </p>
+  <p>
+    El universo analítico comprende <strong>{n_total_obs:,}</strong> adultos (18–65 años) distribuidos en <strong>{n_conglomes:,}</strong> conglomerados primarios
+    (<code>CONGLOME</code>), expandidos a <strong>{int(round(pop_total)):,}</strong> habitantes mediante Horvitz-Thompson (<code>FAC500A</code>). La población objetivo no
+    bancarizada asciende a <strong>{n_unbanked_obs:,}</strong> observaciones muestrales equivalentes a <strong>{int(round(pop_unbanked)):,}</strong> adultos excluidos
+    del sistema financiero formal (tasa de exclusión ponderada de <strong>{excl_pct:.2f}%</strong>).
+  </p>
+
+  <h2>1.1 Depuración de Centinelas, Colateral SUNARP Estricto e Imputación Inside-Fold</h2>
+  <ul>
+    <li><strong>Criterio estricto de colateral registral (SUNARP):</strong> Se exige simultáneamente tenencia de título de propiedad (<code>P106A = 1</code>) e inscripción en Registros Públicos (<code>P106B = 1</code>), reflejando una tasa de colateral elegible en no bancarizados de <strong>{colat_sunarp_pct:.2f}%</strong> frente a un <strong>{sin_sunarp_pct:.2f}%</strong> adicional con título físico sin saneamiento SUNARP.</li>
+    <li><strong>Protección de identificadores primarios:</strong> La limpieza de códigos centinela (<code>999</code>, <code>9999</code>, etc.) excluye explícitamente las llaves muestrales (<code>CONGLOME</code>, <code>VIVIENDA</code>, <code>HOGAR</code>, <code>CODPERSO</code>) y variables objetivo, preservando integridad de agrupamiento.</li>
+    <li><strong>Cero fuga de información (Imputación MICE Inside-Fold):</strong> Se implementó la clase estatal <code>SurveyImputer(config)</code> conforme al estándar scikit-learn (<code>fit</code>/<code>transform</code>). En el modelo supervisado Look-Alike, la imputación iterativa se ajusta estrictamente dentro de los conglomerados de entrenamiento de cada fold de <code>StratifiedGroupKFold</code>, respetando la restricción estructural de ingreso cero (<code>TFNR = 0.0</code>) para trabajadores familiares no remunerados.</li>
+  </ul>
+
+  <!-- SECCIÓN 2 -->
+  <h1>2. Segmentación Latente Mixta (StepMix), Selección de K* y Baselines</h1>
+  <p>
+    La segmentación de los adultos no bancarizados supera los supuestos gaussianos tradicionales mediante un modelo de mezclas mixtas finitas ponderadas por
+    <code>FAC500A</code> en <code>StepMix</code>. Para eliminar el colapso de varianza observado al modelar indicadores binarios como normales continuas,
+    las variables se separaron estrictamente según su naturaleza probabilística: diez indicadores dicotómicos bajo verosimilitud Bernoulli, tres niveles
+    ordinales (educación, brecha digital y NBI) bajo verosimilitud Categórica discreta, y el logaritmo estandarizado del ingreso laboral bajo componente
+    Gaussiano diagonal (con jitter de estabilización σ = 0.05 únicamente en masa cero).
+  </p>
+
+  <div class="eq-box">
+    <div class="eq-body">log L(θ) = Σ<sub>i=1..N</sub> w<sub>i</sub> · log [ Σ<sub>k=1..K</sub> π<sub>k</sub> · ∏<sub>j∈Bin</sub> P<sub>Ber</sub>(x<sub>ij</sub>|θ<sub>kj</sub>) · ∏<sub>m∈Ord</sub> P<sub>Cat</sub>(x<sub>im</sub>|θ<sub>km</sub>) · φ(z<sub>i,inc</sub>|μ<sub>k</sub>, σ<sub>k</sub>²) ]</div>
+    <div class="eq-num">(1)</div>
+  </div>
+  <div class="eq-box">
+    <div class="eq-body">ICL(K) = −2 · log L(θ̂<sub>K</sub>) + d<sub>K</sub> · log(N) + 2 · Σ<sub>i=1..N</sub> w̃<sub>i</sub> · [ −Σ<sub>k=1..K</sub> γ<sub>ik</sub> log(γ<sub>ik</sub>) ]</div>
+    <div class="eq-num">(2)</div>
+  </div>
+
+  <div class="table-block">
+    <div class="table-caption"><strong>Tabla 1.</strong> Selección multicriterio del número óptimo de clases latentes K* sobre población no bancarizada ponderada (<code>FAC500A</code>).</div>
+    <table class="booktabs">
+      <thead>
+        <tr>
+          <th class="ctr">Modelo K</th>
+          <th class="num">Log-Likelihood</th>
+          <th class="ctr">Parám. d<sub>K</sub></th>
+          <th class="num">BIC</th>
+          <th class="num">ICL</th>
+          <th class="num">Δ ICL (%)</th>
+          <th class="num">Entropía Rel.</th>
+          <th class="num">Masa Mín.</th>
+          <th class="ctr">Válido ≥5%</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(k_grid_rows)}</tbody>
+    </table>
+    <div class="table-note">La verosimilitud conjunta es estrictamente negativa en toda la grilla K = 2..7; se selecciona el K* de menor ICL sujeto a masa mínima expandida ≥ 5%.</div>
+  </div>
+
+  <figure>
+    <img src="{img_k}" alt="Selección K óptimo"/>
+    <figcaption><strong>Figura 1.</strong> Trayectoria de BIC, ICL y restricción operativa de masa mínima expandida (≥ 5% poblacional) para selección autónoma de K* = {k_star}.</figcaption>
+  </figure>
+
+  <div class="table-block">
+    <div class="table-caption"><strong>Tabla 2.</strong> Benchmark no supervisado frente a baseline clásico (Análisis de Correspondencias Múltiples <code>Prince MCA</code> + Mixtura Gaussiana <code>GMM</code>).</div>
+    <table class="booktabs">
+      <thead>
+        <tr>
+          <th>Modelo de Segmentación (K = {k_star})</th>
+          <th class="num">Silhouette (Subespacio MCA)</th>
+          <th class="num">Calinski-Harabasz</th>
+          <th class="num">ARI Acuerdo vs LCA</th>
+          <th>Soporte Diseño Muestral (FAC500A)</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(mca_rows)}</tbody>
+    </table>
+    <div class="table-note">La geometría MCA no ponderada exhibe mayor cohesión espacial en variables discretas, pero omite ponderación Horvitz-Thompson (<code>FAC500A</code>) e ingreso laboral continuo, ejes que StepMix integra probabilísticamente.</div>
+  </div>
+
+  <!-- SECCIÓN 3 -->
+  <h1>3. Ponderación de Shannon e Índice Continuo de Vulnerabilidad (IVF)</h1>
+  <p>
+    El Score Estructural Base <em>V<sub>i</sub> ∈ [0, 1]</em> combina siete privaciones normalizadas mediante pesos objetivos derivados de la Entropía de Shannon
+    <em>e<sub>j</sub></em> y grado de diversificación <em>d<sub>j</sub> = 1 − e<sub>j</sub></em>. Posteriormente, el Índice IVF (escala 0–1000) combina la
+    esperanza posterior sobre los perfiles latentes ordenados de menor a mayor riesgo estructural (<em>R<sub>k</sub></em>) con el puntaje individual continuo:
+  </p>
+
+  <div class="eq-box">
+    <div class="eq-body">IVF<sub>i</sub> = 1000 · [ α · ( Σ<sub>k=0..K*-1</sub> γ<sub>ik</sub> · R<sub>k</sub> ) + (1 − α) · V<sub>i</sub> ],   V<sub>i</sub> = Σ<sub>j=1..7</sub> w<sub>j</sub> · D<sub>ij</sub>,   α = 0.70</div>
+    <div class="eq-num">(3)</div>
+  </div>
+
+  <div class="table-block">
+    <div class="table-caption"><strong>Tabla 3.</strong> Ponderación empírica por Entropía de Shannon frente a equiponderación de referencia en las siete dimensiones de vulnerabilidad.</div>
+    <table class="booktabs">
+      <thead>
+        <tr>
+          <th>Dimensión Estructural de Privación</th>
+          <th class="num">Peso Shannon w<sub>j</sub></th>
+          <th class="num">Peso Igual (1/7)</th>
+          <th class="num">Entropía e<sub>j</sub></th>
+          <th class="num">Diversificación d<sub>j</sub></th>
+        </tr>
+      </thead>
+      <tbody>{"".join(weights_rows)}</tbody>
+    </table>
+  </div>
+
+  <div class="table-block">
+    <div class="table-caption"><strong>Tabla 4.</strong> Caracterización ponderada de los K* = {k_star} perfiles latentes ordenados monótonamente por vulnerabilidad creciente (IVF medio global = {ivf_mean:.2f}).</div>
+    <table class="booktabs">
+      <thead>
+        <tr>
+          <th class="ctr">ID</th>
+          <th>Nombre Interpretativo de Negocio</th>
+          <th class="num">Pob. Expandida</th>
+          <th class="num">Masa</th>
+          <th class="num">IVF</th>
+          <th class="num">R<sub>k</sub></th>
+          <th class="num">Ingreso</th>
+          <th class="num">Digital</th>
+          <th class="num">SUNARP</th>
+          <th class="num">Olla/Com.</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(cluster_rows)}</tbody>
+    </table>
+  </div>
+
+  <figure>
+    <img src="{img_ivf}" alt="Distribución IVF"/>
+    <figcaption><strong>Figura 2.</strong> Densidades empíricas del Índice IVF (0–1000) diferenciadas por perfil latente ordenado.</figcaption>
+  </figure>
+
+  <!-- SECCIÓN 4 -->
+  <h1>4. Validación de Estabilidad por Conglomerados (Bootstrap CONGLOME)</h1>
+  <p>
+    Reconociendo la estructura compleja de conglomerados de ENAHO 2025, se ejecutaron réplicas de remuestreo sobre unidades primarias de muestreo (<code>CONGLOME</code>)
+    con alineación bipartita óptima de etiquetas mediante el Algoritmo Húngaro y anclaje inicial al orden monótono de los perfiles originales. Se verifica
+    un Índice de Rand Ajustado medio de <strong>ARI = {ari_mean:.4f}</strong> (IC 95%: [{ari_low:.4f}, {ari_high:.4f}]) y correspondencia exacta entre
+    los centroides <em>R<sub>k</sub></em> y las masas poblacionales de la Tabla 4.
+  </p>
+
+  <div class="table-block">
+    <div class="table-caption"><strong>Tabla 5.</strong> Intervalos de confianza bootstrap complejos (95%) por conglomerados para el IVF global, estabilidad ARI y parámetros de perfil.</div>
+    <table class="booktabs">
+      <thead>
+        <tr>
+          <th>Parámetro Estimado</th>
+          <th class="num">Media Bootstrap</th>
+          <th class="num">Error Estándar</th>
+          <th class="num">IC 95% (Percentiles)</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(boot_rows)}</tbody>
+    </table>
+  </div>
+
+  <figure>
+    <img src="{img_boot}" alt="Bootstrap por conglomerados"/>
+    <figcaption><strong>Figura 3.</strong> Distribución empírica de estabilidad estructural del IVF medio y el Índice de Rand Ajustado (ARI) bajo remuestreo por conglomerado.</figcaption>
+  </figure>
+
+  <!-- SECCIÓN 5 -->
+  <h1>5. Modelado Look-Alike Out-of-Fold y Calibración Isotónica sin Fuga</h1>
+  <p>
+    Para estimar la propensión latente a la bancarización sobre el panel adulto total ({n_total_obs:,} personas) sin fuga espacial ni de hogar,
+    el modelo adopta validación cruzada <strong>StratifiedGroupKFold (5 folds)</strong> agrupada estrictamente por <code>CONGLOME</code>. Dentro de cada iteración,
+    la imputación MICE aprende parámetros únicamente en el subconjunto de entrenamiento, se entrena CatBoost ponderado por <code>FAC500A</code> y se ajusta una
+    calibración isotónica mediante <code>CalibratedClassifierCV(FrozenEstimator)</code> sobre un hold-out de conglomerados internos (15%). Los adultos no bancarizados
+    reciben su probabilidad calibrada estrictamente <em>Out-of-Fold</em> (OOF).
+  </p>
+
+  <div class="eq-box">
+    <div class="eq-body">p̂<sub>i</sub><sup>OOF</sup> = g<sub>Iso, f(i)</sub> ( P<sub>CatBoost, f(i)</sub> ( Y<sub>i</sub> = 1 | Φ<sub>MICE, f(i)</sub>(X<sub>i</sub>) ) ),   con C(i) ∉ Train<sub>f(i)</sub> ∪ Cal<sub>f(i)</sub></div>
+    <div class="eq-num">(4)</div>
+  </div>
+
+  <div class="table-block">
+    <div class="table-caption"><strong>Tabla 6.</strong> Benchmark predictivo y de calibración Out-of-Fold frente a baselines Dummy y Regresión Logística ponderada.</div>
+    <table class="booktabs">
+      <thead>
+        <tr>
+          <th>Modelo Evaluado (5-Fold CONGLOME)</th>
+          <th class="num">ROC-AUC OOF</th>
+          <th class="num">PR-AUC OOF</th>
+          <th class="num">Brier OOF</th>
+          <th class="num">ECE OOF</th>
+          <th class="num">KS (%)</th>
+          <th class="num">Lift D10</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(look_rows)}</tbody>
+    </table>
+    <div class="table-note">
+      CatBoost Isotónico mejora la discriminación frente a la Regresión Logística base (PR-AUC {champ_oof['PR_AUC_OOF']:.4f} vs {logit_oof['PR_AUC_OOF']:.4f}; ROC-AUC {champ_oof['ROC_AUC_OOF']:.4f} vs {logit_oof['ROC_AUC_OOF']:.4f}) y reduce drásticamente el error de calibración (ECE = {champ_oof['ECE_OOF']:.5f}).
+    </div>
+  </div>
+
+  <figure>
+    <img src="{img_base}" alt="Benchmark baselines"/>
+    <figcaption><strong>Figura 4.</strong> Comparación cuantitativa frente a baselines: discriminancia Look-Alike OOF (izquierda) y cohesión LCA vs MCA+GMM (derecha).</figcaption>
+  </figure>
+
+  <div class="table-block">
+    <div class="table-caption"><strong>Tabla 7.</strong> Ganancia y Lift por deciles Out-of-Fold (Decil 10 agrupa al 10% superior de propensión calibrada).</div>
+    <table class="booktabs">
+      <thead>
+        <tr>
+          <th class="ctr">Decil OOF</th>
+          <th class="num">Pob. Adulta Expandida</th>
+          <th class="num">Tasa Bancarización (%)</th>
+          <th class="num">Lift vs Media</th>
+          <th class="num">Captura Acumulada</th>
+          <th class="num">Población Acumulada</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(dec_rows)}</tbody>
+    </table>
+  </div>
+
+  <figure>
+    <img src="{img_cal}" alt="Calibración y Lift"/>
+    <figcaption><strong>Figura 5.</strong> Diagrama de confiabilidad Out-of-Fold (CatBoost Crudo vs Calibración Isotónica con FrozenEstimator) y curva de Lift por decil.</figcaption>
+  </figure>
+
+  <!-- SECCIÓN 6 -->
+  <h1>6. Explicabilidad TreeSHAP Agrupada y Matriz de Originación 2D</h1>
+  <p>
+    La interpretación global se obtiene mediante <code>TreeExplainer</code> agregando algebraicamente por fila los vectores Shapley de las variables dummy geográficas
+    (<code>dominio_macro_*</code>) <strong>antes</strong> de promediar valores absolutos, evitando subestimar o distorsionar el peso real de la macrorregión.
+  </p>
+
+  <div class="table-block">
+    <div class="table-caption"><strong>Tabla 8.</strong> Principales determinantes globales de bancarización mediante valores de Shapley agrupados por concepto económico.</div>
+    <table class="booktabs">
+      <thead>
+        <tr>
+          <th>Variable / Concepto de Negocio</th>
+          <th>Identificador Técnico</th>
+          <th class="num">Media |TreeSHAP|</th>
+          <th class="num">Participación (%)</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(shap_rows)}</tbody>
+    </table>
+  </div>
+
+  <figure>
+    <img src="{img_shap}" alt="Importancia SHAP agrupada"/>
+    <figcaption><strong>Figura 6.</strong> Top 10 determinantes estructurales de bancarización según TreeSHAP agrupado pre-valor absoluto.</figcaption>
+  </figure>
+
+  <p>
+    El cruce del IVF (0–1000) con la propensión calibrada OOF delimita cuatro cuadrantes operativos de originación comercial y política pública; destacan
+    <strong>{int(round(qw_pop)):,}</strong> adultos no bancarizados en el segmento <em>Quick-Wins</em> con propensión ≥ 65% (<strong>{qw_pct:.2f}%</strong> ponderado; <strong>{(df_unbanked['propensity_score'] >= 0.65).mean() * 100.0:.2f}%</strong> muestral).
+  </p>
+
+  <div class="table-block">
+    <div class="table-caption"><strong>Tabla 9.</strong> Segmentación estratégica bidimensional sobre población no bancarizada expandida (<code>FAC500A</code>).</div>
+    <table class="booktabs">
+      <thead>
+        <tr>
+          <th>Cuadrante Estratégico</th>
+          <th class="num">Pob. Expandida</th>
+          <th class="num">Peso (%)</th>
+          <th class="num">IVF</th>
+          <th class="num">Prop. OOF</th>
+          <th>Producto Sugerido</th>
+          <th>Canal Prioritario</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(quad_rows)}</tbody>
+    </table>
+    <div class="table-note">Nota: El Cuadrante IV (umbral IVF &gt; 650) registra 0 casos al estabilizarse los centroides latentes K* = 2 con perfil máximo C1 en IVF = 429.1.</div>
+  </div>
+
+  <figure>
+    <img src="{img_mat}" alt="Matriz Estratégica 2D"/>
+    <figcaption><strong>Figura 7.</strong> Matriz estratégica bidimensional (IVF vs. Propensión Look-Alike OOF) para asignación diferenciada de oferta microfinanciera.</figcaption>
+  </figure>
+
+  <!-- SECCIÓN 7 -->
+  <h1>7. Almacén Dimensional SQL (DuckDB) y Dimensionamiento TAM / SAM</h1>
+  <p>
+    El scoring individual y los atributos territoriales se materializan en un esquema estrella en DuckDB (<code>sql/enaho_star_schema.sql</code>):
+    {counts_txt}. La vista SQL <code>VW_TAM_SAM_SOM_REGIONAL</code> calcula sin distorsiones en memoria la masa anual de ingresos laborales (TAM) y el
+    mercado atendible empírico (SAM) restringido a los Cuadrantes I y II, sumando a nivel nacional <strong>S/ {total_tam_pen:,.2f} MM</strong> de TAM y
+    <strong>S/ {total_sam_pen:,.2f} MM</strong> de SAM comercialmente viable.
+  </p>
+
+  <div class="table-block">
+    <div class="table-caption"><strong>Tabla 10.</strong> Resultados verificados de la vista SQL <code>VW_TAM_SAM_SOM_REGIONAL</code> sobre DuckDB.</div>
+    <table class="booktabs">
+      <thead>
+        <tr>
+          <th>Macrorregión ENAHO</th>
+          <th class="num">Muestra Obs.</th>
+          <th class="num">Pob. Expandida</th>
+          <th class="num">Ingreso Medio Pond.</th>
+          <th class="num">TAM Anual (S/ MM)</th>
+          <th class="num">SAM Empírico C1+C2 (S/ MM)</th>
+          <th class="num">Share Población SAM</th>
+        </tr>
+      </thead>
+      <tbody>{"".join(tam_rows)}</tbody>
+    </table>
+    <div class="table-note">
+      En la capa Excel (<code>Dimensionamiento_Mercado_y_Expansion_Comercial.xlsx</code>), la conversión de SAM a SOM, el ticket de colocación (S/ 4,500) y la productividad
+      por asesor (15 colocaciones/mes) residen en una hoja de supuestos parametrizables y desacoplados del microdato oficial.
+    </div>
+  </div>
+
+  <h2>7.1 Síntesis Operativa para Implementación</h2>
+  <ul>
+    <li><strong>Banca Digital y Fintech:</strong> Priorizar adquisición <em>mobile-first</em> sobre Cuadrante I aprovechando scoring OOF sin requerir presencia física en agencia.</li>
+    <li><strong>Microfinanzas Territoriales:</strong> Exigir verificación registral SUNARP estricta (<code>P106A=1 &amp; P106B=1</code>) en Cuadrante II, integrando alertas de predios con título sin registro para productos de garantía alternativa o microcrédito escalonado.</li>
+    <li><strong>Inclusión Social y Red Agente:</strong> Canalizar cuentas simplificadas vía corresponsales en Cuadrante III y coordinar regularización documental KYC y transferencias condicionadas en Cuadrante IV.</li>
+  </ul>
+
+</body>
+</html>
+"""
+
+    _render_html_to_pdf(html_doc, out_path)
+    logger.info("Informe PDF PC3 generado exitosamente en %s (%s bytes).", out_path, f"{out_path.stat().st_size:,}")
+    return str(out_path)

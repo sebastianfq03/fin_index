@@ -24,6 +24,10 @@ __pycache__/
 pipeline_execution.log
 catboost_info/
 .pytest_cache/
+.ruff_cache/
+
+# Modelos pesados (>100 MB, reproducibles vía run_pipeline.py)
+models/*.joblib
 
 # Archivos temporales del sistema y pruebas
 test_*.png

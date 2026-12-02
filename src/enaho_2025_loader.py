@@ -170,11 +170,11 @@ def load_module_100(file_path: str) -> pd.DataFrame:
     df100.columns = [clean_map[c] for c in df100.columns]
     df100 = _normalize_keys(df100, ["CONGLOME", "VIVIENDA", "HOGAR"])
     
-    # 1. Tenencia de título y colateral hipotecario / microfinanciero
+    # 1. Colateral hipotecario estricto inscrito en SUNARP (P106A == 1 título Y P106B == 1 inscrito)
     p106a = pd.to_numeric(df100.get("P106A", 0), errors="coerce").fillna(0)
     p106b = pd.to_numeric(df100.get("P106B", 0), errors="coerce").fillna(0)
     df100["tiene_colateral_propiedad"] = ((p106a == 1) & (p106b == 1)).astype(int)
-    df100.loc[(df100["tiene_colateral_propiedad"] == 0) & (p106a == 1), "tiene_colateral_propiedad"] = 1
+    df100["tiene_titulo_sin_sunarp"] = ((p106a == 1) & (p106b != 1)).astype(int)
     
     # 2. Índice de Necesidades Básicas Insatisfechas (NBI 1 a 5)
     nbi_cols = ["NBI1", "NBI2", "NBI3", "NBI4", "NBI5"]
@@ -224,7 +224,7 @@ def load_module_100(file_path: str) -> pd.DataFrame:
     
     keep_cols = [
         "CONGLOME", "VIVIENDA", "HOGAR",
-        "tiene_colateral_propiedad", "nbi_score", "internet_hogar", "postpago_hogar",
+        "tiene_colateral_propiedad", "tiene_titulo_sin_sunarp", "nbi_score", "internet_hogar", "postpago_hogar",
         "area", "es_urbano", "dominio_macro", "tamano_poblacional"
     ]
     return df100[keep_cols].drop_duplicates(subset=["CONGLOME", "VIVIENDA", "HOGAR"])
